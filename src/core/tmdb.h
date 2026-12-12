@@ -11,7 +11,7 @@
 #define SB_TMDB_H
 #include "cJSON.h"
 
-typedef struct { int s, e; const char *name, *overview; } TmdbEp;
+typedef struct { int s, e; const char *name, *overview, *date; } TmdbEp;
 typedef struct {
   const char *name, *overview, *logo, *poster;   /* "" when TMDB has none in the app's language */
   const char *genres[8]; int ngenres;             /* TMDB's genre names, in the app's language */
@@ -51,6 +51,10 @@ int  tmdb_wait(TmdbWait *w, const char *type, const char *id, int light, float m
 
 /* one episode's name / overview ("" when there is none); 0 when the episode is unknown */
 int  tmdb_episode(const TmdbLoc *L, int season, int episode, const char **name, const char **overview);
+int  tmdb_season_compatible(const cJSON *meta, const TmdbLoc *L, int season);
+int  tmdb_episode_compatible(const cJSON *meta, const TmdbLoc *L, int season, int episode);
+int  tmdb_episode_for_video(const cJSON *meta, const TmdbLoc *L, const char *vid,
+                            const char **name, const char **overview);
 /* applies a lookup to a meta (once per language, idempotent): description, genres (the English kept in
    "_genresEn"), episode titles and overviews in place; the name, logo and poster beside the English ones
    ("locName", "locLogo", "locPoster") because the library takes its name and poster from the meta */

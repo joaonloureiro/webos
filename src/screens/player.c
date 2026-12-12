@@ -2642,12 +2642,14 @@ static void info_update(void) {
 }
 /* names and stories of the episodes in the app's language (TMDB), once they are known */
 static void loc_apply(void) {
-  if (P.locDone || P.isTrailer || strcmp(P.type, "series")) return;
+  if (P.locDone || P.isTrailer || strcmp(P.type, "series") || !P.meta) return;
   int st = tmdb_state(P.type, P.id, 0); if (st == TMDB_PENDING) return; P.locDone = 1; if (st != TMDB_READY) return;
   const TmdbLoc *L = tmdb_loc(P.type, P.id, 0); if (!L) return; const char *nm, *ov;
-  if (P.season > 0 && P.episode > 0 && tmdb_episode(L, P.season, P.episode, &nm, &ov) && *nm) snprintf(P.epTitle, sizeof P.epTitle, "%s", nm);
-  if (P.next.has) { int s = 0, e = 0; const char *c = strrchr(P.next.vid, ':'); if (c && c > P.next.vid) { const char *q = c - 1; while (q > P.next.vid && *q != ':') q--; s = atoi(q + 1); e = atoi(c + 1); }
-    if (tmdb_episode(L, s, e, &nm, &ov)) { if (*nm) snprintf(P.next.title, sizeof P.next.title, "%s", nm); if (*ov) snprintf(P.next.ov, sizeof P.next.ov, "%s", ov); } }
+  if (P.vid[0] && tmdb_episode_for_video(P.meta, L, P.vid, &nm, &ov) && *nm) snprintf(P.epTitle, sizeof P.epTitle, "%s", nm);
+  if (P.next.has && P.next.vid[0] && tmdb_episode_for_video(P.meta, L, P.next.vid, &nm, &ov)) {
+    if (*nm) snprintf(P.next.title, sizeof P.next.title, "%s", nm);
+    if (*ov) snprintf(P.next.ov, sizeof P.next.ov, "%s", ov);
+  }
 }
 /* a picture that stopped while the TV still says "playing": the time runs on between the TV's reports, so a frozen
    playhead shows as the time pulled back by each report (or, where it is not run on, as a time that does not move) */

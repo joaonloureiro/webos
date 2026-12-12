@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <limits.h>
 #include <time.h>
 #include <dirent.h>
 #include <pthread.h>
@@ -29,7 +30,7 @@ static char *dupe(const char *s) { return strdup(s ? s : ""); }
 static void loc_free(Loc *l) {
   if (!l) return;
   free(l->name); free(l->overview); free(l->logo); free(l->poster); for (int i = 0; i < l->pub.ngenres; i++) free(l->genres[i]);
-  for (int i = 0; i < l->pub.neps; i++) { free((char *)l->eps[i].name); free((char *)l->eps[i].overview); }
+  for (int i = 0; i < l->pub.neps; i++) { free((char *)l->eps[i].name); free((char *)l->eps[i].overview); free((char *)l->eps[i].date); }
   free(l->eps); free(l);
 }
 /* TMDB's stand-in name for an episode it has no title for */
@@ -48,10 +49,11 @@ static Loc *loc_from_json(const cJSON *v) {
   const cJSON *eps = js_obj(v, "eps"), *e; int n = cJSON_GetArraySize(eps), k = 0;
   if (n > 0) l->eps = calloc((size_t)n, sizeof *l->eps);
   cJSON_ArrayForEach(e, eps) { int s, en; if (!e->string || sscanf(e->string, "%d:%d", &s, &en) != 2 || !cJSON_IsArray(e)) continue;
-    const cJSON *a = cJSON_GetArrayItem(e, 0), *b = cJSON_GetArrayItem(e, 1); const char *nm = cJSON_IsString(a) ? a->valuestring : "", *ov = cJSON_IsString(b) ? b->valuestring : "";
+    const cJSON *a = cJSON_GetArrayItem(e, 0), *b = cJSON_GetArrayItem(e, 1), *c = cJSON_GetArrayItem(e, 2);
+    const char *nm = cJSON_IsString(a) ? a->valuestring : "", *ov = cJSON_IsString(b) ? b->valuestring : "", *dt = cJSON_IsString(c) ? c->valuestring : "";
     if (generic_ep(nm)) nm = "";
-    if (!*nm && !*ov) continue;
-    l->eps[k].s = s; l->eps[k].e = en; l->eps[k].name = dupe(nm); l->eps[k].overview = dupe(ov); k++; }
+    if (!*nm && !*ov && !*dt) continue;
+    l->eps[k].s = s; l->eps[k].e = en; l->eps[k].name = dupe(nm); l->eps[k].overview = dupe(ov); l->eps[k].date = dupe(dt); k++; }
   if (k > 1) qsort(l->eps, (size_t)k, sizeof *l->eps, ep_cmp);
   l->pub.name = l->name; l->pub.overview = l->overview; l->pub.logo = l->logo; l->pub.poster = l->poster;
   for (int i = 0; i < l->pub.ngenres; i++) l->pub.genres[i] = l->genres[i];
@@ -121,9 +123,9 @@ static void *season_worker(void *arg) {
     char p[160]; snprintf(p, sizeof p, "/tv/%d/season/%d?language=%s", S->tid, S->ss[i], S->j->lang);
     int st = 0; cJSON *s = tmdb_get(p, S->j->key, &st); const cJSON *e;
     pthread_mutex_lock(&S->m);
-    cJSON_ArrayForEach(e, js_arr(s, "episodes")) { const char *nm = js_str(e, "name", ""), *ov = js_str(e, "overview", ""); if (!*nm && !*ov) continue;
+    cJSON_ArrayForEach(e, js_arr(s, "episodes")) { const char *nm = js_str(e, "name", ""), *ov = js_str(e, "overview", ""), *dt = js_str(e, "air_date", ""); if (!*nm && !*ov && !*dt) continue;
       char k[32]; snprintf(k, sizeof k, "%d:%d", S->ss[i], (int)js_num(e, "episode_number", 0));
-      cJSON *a = cJSON_CreateArray(); cJSON_AddItemToArray(a, cJSON_CreateString(nm)); cJSON_AddItemToArray(a, cJSON_CreateString(ov));
+      cJSON *a = cJSON_CreateArray(); cJSON_AddItemToArray(a, cJSON_CreateString(nm)); cJSON_AddItemToArray(a, cJSON_CreateString(ov)); if (*dt) cJSON_AddItemToArray(a, cJSON_CreateString(dt));
       cJSON_DeleteItemFromObjectCaseSensitive(S->eps, k); cJSON_AddItemToObject(S->eps, k, a); }
     pthread_mutex_unlock(&S->m); cJSON_Delete(s);
   }
@@ -187,14 +189,18 @@ static void run(Job *j) {
   char path[1400]; snprintf(path, sizeof path, "%s/%s_%s.json", locDir, j->lang, j->id);
   char *t = read_file(path, NULL); cJSON *c = t ? cJSON_Parse(t) : NULL; free(t);
   const cJSON *cv0 = js_obj(c, "v");
-  if (cv0 && now_ms() - js_num(c, "at", 0) < FRESH_MS && (j->light || !js_num(cv0, "lt", 0))) { /* on disk and fresh */
+  if (cv0 && now_ms() - js_num(c, "at", 0) < FRESH_MS &&
+      (j->light || (!js_num(cv0, "lt", 0) && (js_num(cv0, "none", 0) || js_num(cv0, "ed", 0) != 0)))) { /* on disk and fresh */
     if (js_num(cv0, "none", 0)) j->none = 1; else j->v = loc_from_json(cv0);
     cJSON_Delete(c); return; }
   cJSON_Delete(c);
   cJSON *v = fetch(j, &j->err, &j->none);
   if (j->err) return;
   if (j->none) { v = cJSON_CreateObject(); cJSON_AddNumberToObject(v, "none", 1); }
-  else j->v = loc_from_json(v);
+  else {
+    if (!j->light) cJSON_AddNumberToObject(v, "ed", 1);
+    j->v = loc_from_json(v);
+  }
   cJSON *o = cJSON_CreateObject(); cJSON_AddNumberToObject(o, "at", (double)(long long)now_ms()); cJSON_AddItemToObject(o, "v", v);
   char *s = cJSON_PrintUnformatted(o); cJSON_Delete(o);
   if (s) { mkdir(locDir, 0755); write_file(path, s, strlen(s)); free(s); }
@@ -320,9 +326,119 @@ int tmdb_wait(TmdbWait *w, const char *type, const char *id, int light, float ma
 int tmdb_episode(const TmdbLoc *L, int season, int episode, const char **name, const char **overview) {
   if (name) *name = ""; if (overview) *overview = "";
   if (!L || !L->neps) return 0;
-  TmdbEp k = { season, episode, NULL, NULL }; const TmdbEp *e = bsearch(&k, L->eps, (size_t)L->neps, sizeof k, ep_cmp);
-  if (!e) return 0;
+  TmdbEp k = { season, episode, NULL, NULL, NULL }; const TmdbEp *e = bsearch(&k, L->eps, (size_t)L->neps, sizeof k, ep_cmp);
+  if (!e || (!*e->name && !*e->overview)) return 0;
   if (name) *name = e->name; if (overview) *overview = e->overview; return 1;
+}
+static long parse_ymd_days(const char *s) {
+  if (!s) return LONG_MIN;
+  for (int i = 0; i < 10; i++) {
+    if (i == 4 || i == 7) { if (s[i] != '-') return LONG_MIN; }
+    else if (s[i] < '0' || s[i] > '9') return LONG_MIN;
+  }
+  long y = (s[0] - '0') * 1000L + (s[1] - '0') * 100L + (s[2] - '0') * 10L + (s[3] - '0');
+  unsigned m = (unsigned)((s[5] - '0') * 10 + (s[6] - '0'));
+  unsigned d = (unsigned)((s[8] - '0') * 10 + (s[9] - '0'));
+  if (y < 1900 || y > 2199 || m < 1 || m > 12 || d < 1 || d > 31) return LONG_MIN;
+  y -= m <= 2;
+  long era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = (unsigned)(y - era * 400);
+  unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097L + (long)doe - 719468L;
+}
+static int season_scan(const cJSON *meta, const TmdbLoc *L, int season, int targetEp,
+                       int *mCountOut, int *mMaxOut, int *tCountOut, int *tMaxOut,
+                       int *matchedDatesOut, const cJSON **targetMOut, const TmdbEp **targetTOut) {
+  int mCount = 0, mMax = 0, tCount = 0, tMax = 0, matchedDates = 0;
+  const cJSON *targetM = NULL;
+  const TmdbEp *targetT = NULL;
+  if (!meta || !L || !L->neps || season < 0) return 0;
+  for (int i = 0; i < L->neps; i++) {
+    if (L->eps[i].s == season && L->eps[i].e > 0) {
+      tCount++;
+      if (L->eps[i].e > tMax) tMax = L->eps[i].e;
+      if (targetEp > 0 && L->eps[i].e == targetEp) targetT = &L->eps[i];
+    }
+  }
+  if (!tCount) return 0;
+  const cJSON *v;
+  cJSON_ArrayForEach(v, cJSON_GetObjectItemCaseSensitive(meta, "videos")) {
+    int s = (int)js_numstr(v, "season", -1), ep = (int)js_numstr(v, "episode", -1);
+    if (s != season || ep <= 0) continue;
+    mCount++;
+    if (ep > mMax) mMax = ep;
+    if (targetEp > 0 && ep == targetEp && !targetM) targetM = v;
+    TmdbEp k = { season, ep, NULL, NULL, NULL };
+    const TmdbEp *te = bsearch(&k, L->eps, (size_t)L->neps, sizeof k, ep_cmp);
+    if (te && te->date && *te->date) {
+      const char *rel = js_str(v, "released", NULL);
+      if (!rel || !*rel) rel = js_str(v, "firstAired", NULL);
+      long md = parse_ymd_days(rel), td = parse_ymd_days(te->date);
+      if (md != LONG_MIN && td != LONG_MIN) {
+        long diff = md - td;
+        if (diff < 0) diff = -diff;
+        if (diff > 3) return 0;
+        matchedDates++;
+      }
+    }
+  }
+  if (!mCount || mMax > tMax) return 0;
+  if (mCountOut) *mCountOut = mCount;
+  if (mMaxOut) *mMaxOut = mMax;
+  if (tCountOut) *tCountOut = tCount;
+  if (tMaxOut) *tMaxOut = tMax;
+  if (matchedDatesOut) *matchedDatesOut = matchedDates;
+  if (targetMOut) *targetMOut = targetM;
+  if (targetTOut) *targetTOut = targetT;
+  return 1;
+}
+static int ep_dates_match(const cJSON *v, const TmdbEp *te) {
+  if (!v || !te || !te->date || !*te->date) return 0;
+  const char *rel = js_str(v, "released", NULL);
+  if (!rel || !*rel) rel = js_str(v, "firstAired", NULL);
+  long tmd = parse_ymd_days(rel), ttd = parse_ymd_days(te->date);
+  if (tmd == LONG_MIN || ttd == LONG_MIN) return 0;
+  long diff = tmd - ttd;
+  if (diff < 0) diff = -diff;
+  return diff <= 3;
+}
+int tmdb_season_compatible(const cJSON *meta, const TmdbLoc *L, int season) {
+  int mCount = 0, mMax = 0, tCount = 0, tMax = 0, matchedDates = 0;
+  if (!season_scan(meta, L, season, 0, &mCount, &mMax, &tCount, &tMax, &matchedDates, NULL, NULL))
+    return 0;
+  return matchedDates == mCount;
+}
+int tmdb_episode_compatible(const cJSON *meta, const TmdbLoc *L, int season, int episode) {
+  if (episode <= 0) return 0;
+  int mCount = 0, mMax = 0, tCount = 0, tMax = 0;
+  const cJSON *targetM = NULL;
+  const TmdbEp *targetT = NULL;
+  if (!season_scan(meta, L, season, episode, &mCount, &mMax, &tCount, &tMax, NULL, &targetM, &targetT))
+    return 0;
+  return targetM && targetT && ep_dates_match(targetM, targetT);
+}
+static int episode_row_compatible(const cJSON *meta, const TmdbLoc *L, const cJSON *row) {
+  if (!row) return 0;
+  int s = (int)js_numstr(row, "season", -1), ep = (int)js_numstr(row, "episode", -1);
+  if (s < 0 || ep <= 0) return 0;
+  const TmdbEp *targetT = NULL;
+  if (!season_scan(meta, L, s, ep, NULL, NULL, NULL, NULL, NULL, NULL, &targetT))
+    return 0;
+  return targetT && ep_dates_match(row, targetT);
+}
+int tmdb_episode_for_video(const cJSON *meta, const TmdbLoc *L, const char *vid,
+                           const char **name, const char **overview) {
+  if (name) *name = "";
+  if (overview) *overview = "";
+  if (!meta || !L || !vid || !*vid) return 0;
+  const cJSON *row = NULL, *v;
+  cJSON_ArrayForEach(v, cJSON_GetObjectItemCaseSensitive(meta, "videos")) {
+    if (!strcmp(js_str(v, "id", ""), vid)) { row = v; break; }
+  }
+  if (!row || !episode_row_compatible(meta, L, row)) return 0;
+  int s = (int)js_numstr(row, "season", -1), ep = (int)js_numstr(row, "episode", -1);
+  return tmdb_episode(L, s, ep, name, overview);
 }
 static void set_str(cJSON *o, const char *k, const char *v) { cJSON *x = cJSON_GetObjectItemCaseSensitive(o, k); if (cJSON_IsString(x)) cJSON_SetValuestring(x, v); else { cJSON_DeleteItemFromObjectCaseSensitive(o, k); cJSON_AddStringToObject(o, k, v); } }
 void tmdb_apply_meta(cJSON *m, const TmdbLoc *L) {
@@ -338,7 +454,9 @@ void tmdb_apply_meta(cJSON *m, const TmdbLoc *L) {
   if (*L->logo) set_str(m, "locLogo", L->logo);
   if (*L->poster) set_str(m, "locPoster", L->poster);
   cJSON *v; cJSON_ArrayForEach(v, cJSON_GetObjectItemCaseSensitive(m, "videos")) {
-    const char *nm, *ov; if (!tmdb_episode(L, (int)js_numstr(v, "season", -1), (int)js_numstr(v, "episode", -1), &nm, &ov)) continue;
+    if (!episode_row_compatible(m, L, v)) continue;
+    int s = (int)js_numstr(v, "season", -1), ep = (int)js_numstr(v, "episode", -1);
+    const char *nm, *ov; if (!tmdb_episode(L, s, ep, &nm, &ov)) continue;
     int hasTitle = cJSON_GetObjectItemCaseSensitive(v, "title") != NULL, hasDesc = cJSON_GetObjectItemCaseSensitive(v, "description") != NULL;
     if (*nm) { if (hasTitle) set_str(v, "title", nm); if (cJSON_GetObjectItemCaseSensitive(v, "name") || !hasTitle) set_str(v, "name", nm); }
     if (*ov) { if (hasDesc) set_str(v, "description", ov); if (cJSON_GetObjectItemCaseSensitive(v, "overview") || !hasDesc) set_str(v, "overview", ov); }
