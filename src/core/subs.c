@@ -168,7 +168,17 @@ const char *subs_lang_canon(const char *code, char *out, size_t cap) { char k[16
   snprintf(out, cap, "%s", a ? a : k); return out; }
 int subs_lang_match(const char *a, const char *b) { if (!a || !b || !*a || !*b) return 0; char x[16], y[16]; return !strcmp(subs_lang_canon(a, x, sizeof x), subs_lang_canon(b, y, sizeof y)); }
 const char *subs_lang_name(const char *code) { char k[16]; base_code(code, k, sizeof k); return *k ? lookup(LANGS, k) : NULL; }
-const char *subs_sub_name(const char *code) { char k[16]; base_code(code, k, sizeof k); if (!*k) return NULL; const char *n = lookup(SUBNAMES, k); return n ? n : lookup(LANGS, k); }
+const char *subs_sub_name(const char *code) {
+  if (!code || !*code) return NULL;
+  char full[24]; size_t i = 0;
+  for (; code[i] && i + 1 < sizeof full; i++) full[i] = code[i] == '_' ? '-' : (char)(code[i] >= 'A' && code[i] <= 'Z' ? code[i] + 32 : code[i]);
+  full[i] = 0;
+  if (!strcmp(full, "pt-br") || !strcmp(full, "ptbr") || !strcmp(full, "pob")) return "Portuguese (BR)";
+  if (!strcmp(full, "pt-pt")) return "Portuguese (PT)";
+  if (!strcmp(full, "es-419") || !strcmp(full, "es-la") || !strcmp(full, "spl")) return "Spanish (LA)";
+  char k[16]; base_code(code, k, sizeof k); if (!*k) return NULL;
+  const char *n = lookup(SUBNAMES, k); return n ? n : lookup(LANGS, k);
+}
 
 /* ---- fetching on a thread of their own ----
    The shared request queue can sit behind six stream addons for 45 s each: a subtitle the viewer just picked, or the
@@ -224,38 +234,147 @@ int subs_os_hash(const char *url, double *size, char out[17]) {
 /* what an entry says of the file it was made for: its name, and whether the video's hash found it ("m": "h" on
    OpenSubtitles' answers; other addons' own words for it) */
 void subs_entry_facts(SubEntry *e, const struct cJSON *s) {
-  const char *rel = js_str(s, "subtitleFileName", js_str(s, "releaseName", js_str(s, "release", ""))); snprintf(e->rel, sizeof e->rel, "%s", rel);
+  const char *rel = js_str(s, "subtitleFileName", js_str(s, "fileName", js_str(s, "filename", js_str(s, "releaseName", js_str(s, "release", "")))));
+  snprintf(e->rel, sizeof e->rel, "%s", rel);
   const char *m = js_str(s, "m", ""); const cJSON *hm = cJSON_GetObjectItemCaseSensitive(s, "hashMatch"); const char *mb = js_str(s, "matchedBy", "");
-  e->hm = !strcmp(m, "h") || cJSON_IsTrue(hm) || (cJSON_IsNumber(hm) && hm->valuedouble > 0) || strstr(mb, "hash") != NULL;
+  int mbHash = 0;
+  if (*mb) {
+    while (*mb == ' ' || *mb == '\t' || *mb == '\r' || *mb == '\n') mb++;
+    char low[64]; size_t i = 0;
+    for (; mb[i] && i + 1 < sizeof low; i++) low[i] = (char)(mb[i] >= 'A' && mb[i] <= 'Z' ? mb[i] + 32 : mb[i]);
+    while (i > 0 && (low[i - 1] == ' ' || low[i - 1] == '\t' || low[i - 1] == '\r' || low[i - 1] == '\n')) i--;
+    low[i] = 0;
+    static const char *const ALLOW[] = {
+      "hash", "moviehash", "movie_hash", "movie-hash", "videohash", "video_hash", "video-hash",
+      "opensubtitles_hash", "osdb_hash", "os_hash", "exact_hash", "hash_match", "hash-match", "hashmatch", NULL
+    };
+    for (int k = 0; ALLOW[k]; k++) if (!strcmp(low, ALLOW[k])) { mbHash = 1; break; }
+  }
+  e->hm = !strcmp(m, "h") || cJSON_IsTrue(hm) || (cJSON_IsNumber(hm) && hm->valuedouble > 0) ||
+          (cJSON_IsString(hm) && (!strcasecmp(hm->valuestring, "true") || !strcmp(hm->valuestring, "1"))) || mbHash;
   const cJSON *fm = cJSON_GetObjectItemCaseSensitive(s, "fpsMilli"); double fp = cJSON_IsNumber(fm) ? fm->valuedouble : cJSON_IsString(fm) ? atof(fm->valuestring) : 0;
   e->fps = fp > 10000 && fp < 61000 ? fp / 1000 : 0;
   e->forced = forcedsubs_entry(s, e->label);
 }
-/* the hash worked out for the stream last asked about (the reference Auto-sync uses asks again with it) */
-static pthread_mutex_t hmu = PTHREAD_MUTEX_INITIALIZER; static char hUrl[4096], hHash[24]; static double hSize;
-static void hash_keep(const char *url, const char *h, double size) { pthread_mutex_lock(&hmu); snprintf(hUrl, sizeof hUrl, "%s", url); snprintf(hHash, sizeof hHash, "%s", h); hSize = size; pthread_mutex_unlock(&hmu); }
+/* the hashes worked out for recent streams (shared across subs_list_q, subs_find, and Auto-sync) */
+static pthread_mutex_t hmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t hcv = PTHREAD_COND_INITIALIZER;
+typedef struct { char url[4096], hash[24]; double size; int busy, done; } HashSlot;
+static HashSlot hSlots[4];
+static int hNext;
+static int hash_find_locked(const char *url) {
+  for (int i = 0; i < 4; i++) if ((hSlots[i].busy || hSlots[i].done) && !strcmp(url, hSlots[i].url)) return i;
+  return -1;
+}
+static int hash_pick_locked(void) {
+  for (int k = 0; k < 4; k++) { int i = (hNext + k) & 3; if (!hSlots[i].busy && !hSlots[i].done) { hNext = (i + 1) & 3; return i; } }
+  for (int k = 0; k < 4; k++) { int i = (hNext + k) & 3; if (!hSlots[i].busy) { hNext = (i + 1) & 3; return i; } }
+  return -1;
+}
+static void hash_keep(const char *url, const char *h, double size) {
+  if (!url || !*url) return;
+  pthread_mutex_lock(&hmu);
+  int idx = hash_find_locked(url);
+  if (idx >= 0) {
+    if (hSlots[idx].busy) { pthread_mutex_unlock(&hmu); return; }
+  } else {
+    idx = hash_pick_locked();
+    if (idx < 0) { pthread_mutex_unlock(&hmu); return; }
+  }
+  HashSlot *sl = &hSlots[idx];
+  snprintf(sl->url, sizeof sl->url, "%s", url);
+  snprintf(sl->hash, sizeof sl->hash, "%s", h ? h : "");
+  sl->size = size; sl->done = 1; sl->busy = 0;
+  pthread_mutex_unlock(&hmu);
+}
+static int hash_acquire(const char *url, double *size, char out[17]) {
+  out[0] = 0; if (!url || !*url) return 0;
+  pthread_mutex_lock(&hmu);
+  int idx = -1;
+  for (;;) {
+    int f = hash_find_locked(url);
+    if (f >= 0) {
+      HashSlot *sl = &hSlots[f];
+      if (sl->busy) { pthread_cond_wait(&hcv, &hmu); continue; }
+      if (sl->done) {
+        int ok = sl->hash[0] != 0;
+        if (ok) { snprintf(out, 17, "%.16s", sl->hash); if (size && sl->size > 0) *size = sl->size; }
+        pthread_mutex_unlock(&hmu); return ok;
+      }
+    }
+    idx = hash_pick_locked();
+    if (idx >= 0) break;
+    pthread_cond_wait(&hcv, &hmu);
+  }
+  HashSlot *sl = &hSlots[idx];
+  snprintf(sl->url, sizeof sl->url, "%s", url);
+  sl->hash[0] = 0; sl->size = 0; sl->busy = 1; sl->done = 0;
+  pthread_mutex_unlock(&hmu);
+
+  double sz = size ? *size : 0; char h[17] = "";
+  int ok = subs_os_hash(url, &sz, h);
+
+  pthread_mutex_lock(&hmu);
+  sl = &hSlots[idx];
+  snprintf(sl->hash, sizeof sl->hash, "%s", ok ? h : "");
+  sl->size = ok ? sz : 0; sl->done = 1; sl->busy = 0;
+  pthread_cond_broadcast(&hcv);
+  pthread_mutex_unlock(&hmu);
+  if (ok) { snprintf(out, 17, "%.16s", h); if (size) *size = sz; }
+  return ok;
+}
 int subs_hash_of(const char *url, char out[24], double *size) {
-  pthread_mutex_lock(&hmu); int ok = hHash[0] && !strcmp(url, hUrl); if (ok) { snprintf(out, 24, "%s", hHash); if (size) *size = hSize; } pthread_mutex_unlock(&hmu); return ok;
+  if (!url || !*url) return 0;
+  pthread_mutex_lock(&hmu);
+  int f = hash_find_locked(url);
+  int ok = f >= 0 && hSlots[f].done && hSlots[f].hash[0] != 0;
+  if (ok) { snprintf(out, 24, "%s", hSlots[f].hash); if (size) *size = hSlots[f].size; }
+  pthread_mutex_unlock(&hmu);
+  return ok;
 }
 
-/* ---- the built-in OpenSubtitles list: asked by id alone, English first, then by name, 12 per language ---- */
-typedef struct { void (*cb)(SubEntry *, int, int, void *); void *ud; } ListReq;
+/* ---- the built-in OpenSubtitles list: asked with file hints when known, English first, then by name, 12 per language (hash matches always kept) ---- */
+typedef struct { void (*cb)(SubEntry *, int, int, void *); void *ud; SubQuery q; int hasQ; } ListReq;
 static int cmp_os(const void *a, const void *b) { const SubEntry *x = a, *y = b; int xe = !strcmp(x->lang, "eng"), ye = !strcmp(y->lang, "eng"); if (xe != ye) return ye - xe; int c = strcmp(x->name, y->name); return c ? c : x->n - y->n; }
 static void on_list(int st, const unsigned char *b, size_t n, void *ud) {
-  (void)n; ListReq *r = ud; cJSON *j = st == 200 ? net_json(b) : NULL; const cJSON *arr = js_arr(j, "subtitles"), *s;
-  SubEntry *out = calloc(256, sizeof *out); int no = 0; char langs[64][8]; int per[64], nl = 0;
-  if (arr) cJSON_ArrayForEach(s, arr) { if (no >= 256) break; const char *url = js_str(s, "url", NULL); char lang[8]; snprintf(lang, sizeof lang, "%s", js_str(s, "lang", "")); for (char *p = lang; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32; if (!*lang || !url || strlen(url) >= sizeof out->url) continue;
-    int li = -1; for (int i = 0; i < nl; i++) if (!strcmp(langs[i], lang)) li = i; if (li < 0 && nl < 64) { li = nl++; snprintf(langs[li], 8, "%s", lang); per[li] = 0; } if (li < 0) continue;
-    if (++per[li] > 12) continue; SubEntry *e = &out[no++]; snprintf(e->lang, sizeof e->lang, "%s", lang); const char *nm = subs_sub_name(lang);
-    if (nm) snprintf(e->name, sizeof e->name, "%s", nm); else { snprintf(e->name, sizeof e->name, "%s", lang); for (char *p = e->name; *p; p++) if (*p >= 'a' && *p <= 'z') *p -= 32; }
-    snprintf(e->url, sizeof e->url, "%s", url); snprintf(e->addon, sizeof e->addon, "OpenSubtitles"); e->from = SUB_FALLBACK; e->order = 999; e->n = per[li]; subs_entry_facts(e, s); }
+  (void)n; ListReq *r = ud; cJSON *j = st >= 200 && st < 300 ? net_json(b) : NULL; const cJSON *arr = js_arr(j, "subtitles"), *s;
+  SubEntry *out = calloc(256, sizeof *out); int no = 0; char langs[64][24]; int per[64], nl = 0;
+  if (arr) cJSON_ArrayForEach(s, arr) { if (no >= 256) break; const char *url = js_str(s, "url", NULL); char lang[24]; snprintf(lang, sizeof lang, "%s", js_str(s, "lang", "")); for (char *p = lang; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32; if (!*lang || !url || strlen(url) >= sizeof out->url) continue;
+    SubEntry tmp; memset(&tmp, 0, sizeof tmp); snprintf(tmp.lang, sizeof tmp.lang, "%s", lang); snprintf(tmp.label, sizeof tmp.label, "%s", js_str(s, "label", ""));
+    snprintf(tmp.url, sizeof tmp.url, "%s", url); snprintf(tmp.addon, sizeof tmp.addon, "OpenSubtitles"); tmp.from = SUB_FALLBACK; tmp.order = 999; subs_entry_facts(&tmp, s);
+    if (!r->q.hash[0]) tmp.hm = 0;
+    int li = -1; for (int i = 0; i < nl; i++) if (!strcmp(langs[i], lang)) li = i; if (li < 0 && nl < 64) { li = nl++; snprintf(langs[li], sizeof langs[li], "%s", lang); per[li] = 0; } if (li < 0) continue;
+    if (++per[li] > 12 && !tmp.hm) continue; tmp.n = per[li];
+    const char *nm = subs_sub_name(lang);
+    if (nm) snprintf(tmp.name, sizeof tmp.name, "%s", nm); else { snprintf(tmp.name, sizeof tmp.name, "%s", lang); for (char *p = tmp.name; *p; p++) if (*p >= 'a' && *p <= 'z') *p -= 32; }
+    out[no++] = tmp; }
   if (no) qsort(out, no, sizeof *out, cmp_os);
   r->cb(out, no, j != NULL, r->ud); net_json_free(j); free(r);
 }
+static void build_extras(const SubQuery *q, char *ex, size_t cap) {
+  ex[0] = 0; char n[32];
+  if (q->filename[0]) addon_extra_add(ex, cap, "filename", q->filename); /* (the official core's order: filename, videoSize, videoHash) */
+  if (q->size > 0) { snprintf(n, sizeof n, "%.0f", q->size); addon_extra_add(ex, cap, "videoSize", n); }
+  if (q->hash[0]) addon_extra_add(ex, cap, "videoHash", q->hash);
+}
+static void *list_q_main(void *a) {
+  plat_thread_background(5);
+  SubJob *j = a; ListReq *r = j->ud; SubQuery *q = &r->q;
+  if (!q->hash[0] && q->hashable) { double sz = q->size; char h[17]; if (hash_acquire(q->url, &sz, h)) { snprintf(q->hash, sizeof q->hash, "%s", h); q->size = sz; } }
+  char ex[1400], url[SB_ADDON_REQ + 2048]; build_extras(q, ex, sizeof ex);
+  addon_url(url, sizeof url, "https://opensubtitles-v3.strem.io", "subtitles", q->type, q->vid, ex);
+  j->url = strdup(url);
+  return job_main(j);
+}
+void subs_list_q(const SubQuery *q, void (*cb)(SubEntry *, int, int, void *), void *ud) {
+  if (!q) return;
+  ListReq *r = calloc(1, sizeof *r); r->cb = cb; r->ud = ud; r->q = *q; r->hasQ = 1;
+  SubJob *j = calloc(1, sizeof *j); j->list = 1; j->os = 1; j->ud = r;
+  pthread_t t; if (pthread_create(&t, NULL, list_q_main, j)) list_q_main(j); else pthread_detach(t);
+}
 void subs_list(const char *type, const char *vid, void (*cb)(SubEntry *, int, int, void *), void *ud) {
-  char t[96], enc[400], url[600]; addon_urlenc(type, t, sizeof t); addon_urlenc(vid, enc, sizeof enc);
-  snprintf(url, sizeof url, "https://opensubtitles-v3.strem.io/subtitles/%s/%s.json", t, enc);
-  ListReq *r = malloc(sizeof *r); r->cb = cb; r->ud = ud; SubJob *j = calloc(1, sizeof *j); j->url = strdup(url); j->list = 1; j->os = 1; j->ud = r; job_start(j);
+  SubQuery q; memset(&q, 0, sizeof q); snprintf(q.type, sizeof q.type, "%s", type ? type : ""); snprintf(q.vid, sizeof q.vid, "%s", vid ? vid : "");
+  subs_list_q(&q, cb, ud);
 }
 
 /* ---- the addons' lists: every installed subtitles addon for this video, asked with the file's hash, size and name
@@ -272,11 +391,13 @@ static void list_parse(SubJob *j) {
   char langs[64][16]; int per[64], nl = 0; const FindSrc *fs = &j->fq->src[j->src];
   if (arr) cJSON_ArrayForEach(s, arr) { if (j->ngot >= n) break; const char *url = js_str(s, "url", NULL); if (!url || !*url || strlen(url) >= SB_SUB_URL) continue;
     char lang[24]; snprintf(lang, sizeof lang, "%s", js_str(s, "lang", "und")); for (char *p = lang; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32; if (!*lang) snprintf(lang, sizeof lang, "und");
+    SubEntry tmp; memset(&tmp, 0, sizeof tmp); snprintf(tmp.lang, sizeof tmp.lang, "%s", lang); snprintf(tmp.url, sizeof tmp.url, "%s", url); snprintf(tmp.label, sizeof tmp.label, "%s", js_str(s, "label", ""));
+    snprintf(tmp.addon, sizeof tmp.addon, "%s", fs->name); tmp.from = fs->from; tmp.order = fs->order; subs_entry_facts(&tmp, s);
+    if (!j->fq->q.hash[0]) tmp.hm = 0;
     char key[16]; subs_lang_canon(lang, key, sizeof key);
     int li = -1; for (int i = 0; i < nl; i++) if (!strcmp(langs[i], key)) li = i; if (li < 0 && nl < 64) { li = nl++; snprintf(langs[li], sizeof langs[li], "%s", key); per[li] = 0; } if (li < 0) continue;
-    if (++per[li] > 12) continue; /* 12 per language from one source: enough to choose from */
-    SubEntry *e = &j->got[j->ngot++]; snprintf(e->lang, sizeof e->lang, "%s", lang); snprintf(e->url, sizeof e->url, "%s", url); snprintf(e->label, sizeof e->label, "%s", js_str(s, "label", ""));
-    snprintf(e->addon, sizeof e->addon, "%s", fs->name); e->from = fs->from; e->order = fs->order; e->n = per[li]; subs_entry_facts(e, s); }
+    if (++per[li] > 12 && !tmp.hm) continue; /* 12 unverified per language from one source; hash matches always kept */
+    tmp.n = per[li]; j->got[j->ngot++] = tmp; }
   cJSON_Delete(js); free(j->body); j->body = NULL;
 }
 static void entry_name(SubEntry *e) {
@@ -290,10 +411,30 @@ static void find_deliver(FindQ *f) {
   f->cb(out, f->n, f->pending <= 0, f->nok, f->ud);
   if (f->pending <= 0) { free(f->all); free(f); }
 }
+void subs_dedup_merge(SubEntry *dst, int *ndst, int cap, const SubEntry *src, int nsrc) {
+  for (int i = 0; i < nsrc; i++) {
+    int dup = -1;
+    for (int k = 0; k < *ndst; k++) if (!strcmp(dst[k].url, src[i].url)) { dup = k; break; }
+    if (dup >= 0) {
+      dst[dup].hm |= src[i].hm;
+      dst[dup].forced |= src[i].forced;
+      if (!dst[dup].rel[0] && src[i].rel[0]) snprintf(dst[dup].rel, sizeof dst[dup].rel, "%s", src[i].rel);
+      if (!dst[dup].label[0] && src[i].label[0]) snprintf(dst[dup].label, sizeof dst[dup].label, "%s", src[i].label);
+      if (dst[dup].fps <= 0 && src[i].fps > 0) dst[dup].fps = src[i].fps;
+      continue;
+    }
+    if (*ndst >= cap) continue;
+    dst[*ndst] = src[i]; entry_name(&dst[*ndst]); (*ndst)++;
+  }
+}
 static void find_add(FindQ *f, const SubEntry *e, int n) {
-  for (int i = 0; i < n; i++) { int dup = 0; for (int k = 0; k < f->n && !dup; k++) dup = !strcmp(f->all[k].url, e[i].url); if (dup) continue;
-    if (f->n == f->cap) { f->cap = f->cap ? f->cap * 2 : 64; f->all = realloc(f->all, f->cap * sizeof *f->all); }
-    f->all[f->n] = e[i]; entry_name(&f->all[f->n]); f->n++; }
+  int need = f->n + n;
+  if (need > f->cap) {
+    int nc = f->cap ? f->cap : 64; while (nc < need) nc *= 2;
+    SubEntry *p = realloc(f->all, (size_t)nc * sizeof *p); if (!p) return;
+    f->all = p; f->cap = nc;
+  }
+  subs_dedup_merge(f->all, &f->n, f->cap, e, n);
   qsort(f->all, f->n, sizeof *f->all, cmp_entry);
 }
 static void find_answer(SubJob *j) {
@@ -305,11 +446,9 @@ static void find_answer(SubJob *j) {
 /* the hash (when the file can be read in ranges), then one request per source */
 static void *find_main(void *a) { plat_thread_background(5);
   FindQ *f = a; SubQuery *q = &f->q;
-  if (!q->hash[0] && q->hashable) { double sz = q->size; char h[17]; if (subs_os_hash(q->url, &sz, h)) { snprintf(q->hash, sizeof q->hash, "%s", h); q->size = sz; } }
+  if (!q->hash[0] && q->hashable) { double sz = q->size; char h[17]; if (hash_acquire(q->url, &sz, h)) { snprintf(q->hash, sizeof q->hash, "%s", h); q->size = sz; } }
   if (q->hash[0]) hash_keep(q->url, q->hash, q->size);
-  char ex[1400] = "", n[32]; if (q->filename[0]) addon_extra_add(ex, sizeof ex, "filename", q->filename); /* (the official core's order: filename, videoSize, videoHash) */
-  if (q->size > 0) { snprintf(n, sizeof n, "%.0f", q->size); addon_extra_add(ex, sizeof ex, "videoSize", n); }
-  if (q->hash[0]) addon_extra_add(ex, sizeof ex, "videoHash", q->hash);
+  char ex[1400]; build_extras(q, ex, sizeof ex);
   fprintf(stderr, "[subs] asking %d source(s) for %s (%s%s%s%s)\n", f->nsrc, q->type, q->hash[0] ? "hash " : "", q->size > 0 ? "size " : "", q->filename[0] ? "file name" : "", q->hash[0] || q->size > 0 || q->filename[0] ? "" : "no file facts"); /* (which facts were sent, never the file's name, hash or the title: a shared log does not say what was watched from them) */
   int ns = f->nsrc; /* f may be gone once the last request is out */
   for (int i = 0; i < ns; i++) { SubJob *j = calloc(1, sizeof *j); char url[SB_ADDON_REQ + 2048]; addon_url(url, sizeof url, f->src[i].base, "subtitles", q->type, q->vid, ex); addon_q_add(url, sizeof url, f->src[i].q);

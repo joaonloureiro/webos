@@ -61,7 +61,7 @@ static volatile unsigned session;
 static struct {
   char mediaId[64]; VidState st; int live, loaded, ended, error, playing, pausedByUs, audioUnsup;
   char err[160]; double pos, dur, bufEnd, fps; int w, h, rate; long bits; char hdr[24], scan[24];
-  VidTrack aud[16]; int naud; VidTrack txt[24]; int ntxt; int curAud, curTxt;
+  VidTrack aud[16]; int naud; VidTrack txt[64]; int ntxt; int curAud, curTxt;
   int bindWanted, died, diedBehind;
   long sei[12]; int vui[3], seiOk; /* an HDR10 film's mastering values and colour description, as the pipeline's videoInfo gave them (SEI_KEYS order) */
 } S;
@@ -245,7 +245,7 @@ static void parse_tracks(const char *p) {
       snprintf(t->codec, sizeof t->codec, "%s", codec); t->channels = ch > 0 ? (int)ch : 0;
       t->idx = S.naud; S.naud++; o = e; } }
   const char *s = strstr(p, "\"subtitleTrackInfo\"");
-  if (s) { const char *o = strchr(s, '['); while (o && *o && S.ntxt < 24) { o++; while (*o == ' ' || *o == ',' || *o == '\n') o++; if (*o != '{') break; const char *e = obj_end(o); if (!e) break;
+  if (s) { const char *o = strchr(s, '['); while (o && *o && S.ntxt < 64) { o++; while (*o == ' ' || *o == ',' || *o == '\n') o++; if (*o != '{') break; const char *e = obj_end(o); if (!e) break;
       VidTrack *t = &S.txt[S.ntxt]; memset(t, 0, sizeof *t); str_in(o, e, "\"language\":\"", t->lang, sizeof t->lang); if (!strcmp(t->lang, "(null)")) t->lang[0] = 0; /* this pipeline never names them: the file's own tracks do (mkvsubs) */
       double tn = num_in(o, e, "\"trackNum\":"); t->idx = tn >= 0 ? (int)tn : S.ntxt;
       S.ntxt++; o = e; } }

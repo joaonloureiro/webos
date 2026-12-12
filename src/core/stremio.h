@@ -143,7 +143,7 @@ void sb_remember_stream(const char *id, const char *vid, const Stream *s);
    name; label: the addon's own label for it ("" when none); order: the addon's place in the list */
 enum { SUB_STREAM = 0, SUB_ADDON = 1, SUB_FALLBACK = 2 };
 #define SB_SUB_URL 2048 /* a subtitle's address: an addon that keeps its setup in its own address (past 1 KB) gives subtitles under it (#30); 2 KB, not the 4 of an addon's own address: kept per entry (lists of hundreds, 128 streams' carried ones) */
-typedef struct { char lang[24], name[64], url[SB_SUB_URL]; int n; char addon[64], label[96]; int from, order; char rel[96]; int hm, forced; double fps; } SubEntry; /* rel: the file's own name when told; hm: found by the video's hash; forced: only the lines in another language and the signs (its flag, else its name); fps: the frame rate it was timed for (0 unknown) */
+typedef struct { char lang[24], name[64], url[SB_SUB_URL]; int n; char addon[64], label[96]; int from, order; char rel[192]; int hm, forced; double fps; } SubEntry; /* rel: the file's own name when told; hm: found by the video's hash; forced: only the lines in another language and the signs (its flag, else its name); fps: the frame rate it was timed for (0 unknown) */
 /* the subtitles a stream object carried (stream.subtitles), kept from its addon's answer; *out malloc'd (NULL when none) */
 int  sb_stream_subs(const Stream *s, SubEntry **out);
 
