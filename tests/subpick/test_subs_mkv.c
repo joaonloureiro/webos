@@ -443,6 +443,34 @@ int main(void) {
     cJSON_Delete(mock_addons); mock_addons = NULL;
   }
 
+  /* 9. Built-in OpenSubtitles filters to configured default + fallback languages before hitting 256-entry cap */
+  {
+    static char bigBuf[65536];
+    size_t off = (size_t)snprintf(bigBuf, sizeof bigBuf, "{\"subtitles\":[");
+    for (int i = 0; i < 270; i++) {
+      const char *lg = (i % 3 == 0) ? "ara" : (i % 3 == 1) ? "spa" : "pt-pt";
+      off += (size_t)snprintf(bigBuf + off, sizeof bigBuf - off,
+        "%s{\"m\":\"i\",\"lang\":\"%s\",\"url\":\"http://os/%s_%d.srt\"}", i ? "," : "", lg, lg, i);
+    }
+    off += (size_t)snprintf(bigBuf + off, sizeof bigBuf - off,
+      ",{\"m\":\"i\",\"lang\":\"eng\",\"url\":\"http://os/eng_last.srt\"},{\"m\":\"i\",\"lang\":\"pob\",\"url\":\"http://os/pob_last.srt\"}]}");
+    MN.listStatus = 200;
+    MN.listBody = bigBuf;
+
+    SubQuery q = {0};
+    snprintf(q.type, sizeof q.type, "movie");
+    snprintf(q.vid, sizeof q.vid, "tt9991234");
+    snprintf(q.lang1, sizeof q.lang1, "pob");
+    snprintf(q.lang2, sizeof q.lang2, "eng");
+    ListRes lr = {0};
+    subs_list_q(&q, on_list_res, &lr);
+    for (int i = 0; i < 200 && !lr.done; i++) { usleep(5000); subs_pump(); }
+    CHK(lr.done && lr.ok && lr.n == 2, "OpenSubtitles filter keeps only configured primary + fallback across >260 other-lang entries");
+    CHK(lr.n == 2 && !strcmp(lr.subs[0].lang, "pob") && !strcmp(lr.subs[1].lang, "eng"),
+        "OpenSubtitles filter orders primary language (pob) before fallback (eng) and excludes pt-pt/ara/spa");
+    free(lr.subs);
+  }
+
   printf(bad ? "test_subs_mkv: %d FAILED\n" : "test_subs_mkv: all passed\n", bad);
   return bad != 0;
 }

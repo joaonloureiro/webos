@@ -508,6 +508,7 @@ static void led_put(const char *o, const char *e) { pthread_mutex_lock(&ledMu); 
   char *a = strdup(o), *b = strdup(e); if (a && b) { free(LED[k].orig); free(LED[k].eff); LED[k].orig = a; LED[k].eff = b; } else { free(a); free(b); } pthread_mutex_unlock(&ledMu); }
 static void led_drop(const char *o) { pthread_mutex_lock(&ledMu); for (int i = 0; i < 8; i++) if (LED[i].orig && !strcmp(LED[i].orig, o)) { free(LED[i].orig); free(LED[i].eff); LED[i].orig = LED[i].eff = NULL; } pthread_mutex_unlock(&ledMu); }
 int net_led_known(const char *url) { pthread_mutex_lock(&ledMu); int k = 0; for (int i = 0; i < 8; i++) if (LED[i].orig && !strcmp(LED[i].orig, url)) k = 1; pthread_mutex_unlock(&ledMu); return k; }
+void net_led_drop(const char *url) { if (url && *url) led_drop(url); }
 static void led_get(NetRange *h, const char *url) { if (h->eff && h->orig && !strcmp(h->orig, url)) return; pthread_mutex_lock(&ledMu);
   for (int i = 0; i < 8; i++) if (LED[i].orig && !strcmp(LED[i].orig, url)) { char *a = strdup(LED[i].orig), *b = strdup(LED[i].eff); if (a && b) { free(h->orig); free(h->eff); h->orig = a; h->eff = b; } else { free(a); free(b); } break; }
   pthread_mutex_unlock(&ledMu); }

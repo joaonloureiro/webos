@@ -5,11 +5,14 @@
 #include "core/keys.h"
 #include "core/i18n.h"
 #include "core/net.h"
+#include "core/profaddon.h"
+#include "core/profiles.h"
 #include "core/store.h"
 #include "core/json.h"
 #include "ui/gfx.h"
 #include "ui/text.h"
 #include "ui/qr.h"
+#include "ui/qrcard.h"
 #include "ui/img.h"
 #include "ui/glass.h"
 #include "ui/widgets.h"
@@ -26,7 +29,7 @@ static struct {
   char email[128], pass[128], err[256];
   char code[16], link[256], stat[128]; int qrOk, started, renewing; double pollAt, codeAt; unsigned pollReq;
   int revealed; double revealAt; Timer1 in;
-  int done; Timer1 doneT; int left; double doneAt; int restarting; Timer1 restart;
+  int done, onboard; Timer1 doneT; int left; double doneAt; int restarting; Timer1 restart;
   Nudge nudge; double t0;
   Osk osk;
 } L;
@@ -55,7 +58,14 @@ static void on_create(int status, const unsigned char *body, size_t len, void *u
    shown one stays until the new one is here, so the code never blinks out */
 static void renew(const char *why) { if (L.renewing || L.done) return; L.renewing = 1; fprintf(stderr, "[login] a new sign-in code (%s)\n", why); net_get("https://link.stremio.com/api/create", on_create, NULL); }
 static void start_qr(void) { if (L.started) return; L.started = 1; L.stat[0] = 0; net_get("https://link.stremio.com/api/create", on_create, NULL); }
-static void step(void) { if (--L.left <= 0 && !L.restarting) { L.restarting = 1; timer_start(&L.restart, 0.5f); } }
+static void start_home(void) { if (L.restarting) return; L.restarting = 1; L.doneAt = app_now(); timer_start(&L.restart, 0.5f); }
+static void on_onboard_done(void *ud) { (void)ud; if (!L.done) return; L.onboard = 2; start_home(); }
+static void ready(void) {
+  if (L.restarting || L.onboard) return;
+  if (sb_signed_in() && !profaddon_info(PROF_MAIN, NULL, 0, NULL)) { L.onboard = 1; qrcard_show_prof_addon_onboard(on_onboard_done, NULL); return; }
+  start_home();
+}
+static void step(void) { if (--L.left <= 0) ready(); }
 static void on_user(int ok, const char *err, void *ud) { (void)ok; (void)err; (void)ud; step(); }
 static void on_addons(int changed, void *ud) { (void)changed; (void)ud; step(); }
 static void on_lib(int changed, void *ud) { (void)changed; (void)ud; step(); }
@@ -77,7 +87,7 @@ static void enter(const void *p) { (void)p;
   L.zone = 0; L.editing = 0; L.t0 = app_now(); if (!L.revealed) L.revealAt = app_now() + 1.6; /* the halves wait for the QR code (1.6 s at most), then rise in together */
   start_qr();
 }
-static void leave(void) { if (L.pollReq) net_cancel(L.pollReq); L.pollReq = 0; SDL_StopTextInput(); L.editing = 0; }
+static void leave(void) { if (L.pollReq) net_cancel(L.pollReq); L.pollReq = 0; SDL_StopTextInput(); L.editing = 0; if (L.onboard == 1) { L.done = 0; L.onboard = 2; qrcard_close(); } }
 static int key(int k) {
   if (L.done) return 1;
   if (L.editing && L.osk.open) { char *f = L.zone ? L.pass : L.email; int r = osk_key(&L.osk, k, f, 128);
@@ -102,7 +112,7 @@ static void tick(float dt) {
   if (L.qrOk && !L.done && !L.renewing && app_now() - L.codeAt > 240) renew("4 minutes old");
   if (L.qrOk && !L.done && !L.pollReq && app_now() >= L.pollAt) { char u[320]; snprintf(u, sizeof u, "https://link.stremio.com/api/read?code=%s", L.code); L.pollReq = net_get(u, on_read, NULL); L.pollAt = app_now() + 2.5; }
   if (L.done) { timer_tick(&L.doneT, dt);
-    if (!L.restarting && app_now() - L.doneAt > 9) { L.restarting = 1; timer_start(&L.restart, 0.5f); } /* a slow network never keeps it here */
+    if (!L.restarting && !L.onboard && app_now() - L.doneAt > 9) ready(); /* a slow network never keeps it here */
     if (L.restarting && timer_tick(&L.restart, dt) >= 1 && !L.restart.on) { /* the app restarts behind the start screen */
       L.restart.on = 0; L.restarting = 2; app_splash_done = 0; splash_start(1, L.doneAt); topNav.idx = NAV_HOME; app_go(SCR_HOME, NULL, 1); memset(&L, 0, sizeof L); } }
 }
@@ -189,7 +199,7 @@ static void draw(void) {
     gfx_offset_pop(); gfx_opacity_pop();
     gfx_scale_pop(); gfx_opacity_pop();
   }
-  if (L.done) { /* "Signed in! Loading…" with the running line */
+  if (L.done && L.onboard != 1) { /* "Signed in! Loading…" with the running line */
     float x = timer_x(&L.doneT) * 0.6f; float da = x < 0.2f ? 0 : (x - 0.2f) / 0.4f > 1 ? 1 : (x - 0.2f) / 0.4f;
     login_loading_draw(L.doneAt, da);
   }

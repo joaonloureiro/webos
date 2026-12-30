@@ -17,6 +17,7 @@ typedef struct {
   const char *badge;            /* a service's mark (an icon's name) over the title, white on badgeBg; NULL = none */
   uint32_t badgeBg;             /* the service's own colour: the badge, the tick when it is done */
   int code;                     /* the title is a code to type: large and spaced; the address under the QR is left out */
+  const char *closeLabel;       /* bottom key hint label; NULL = "Close" */
 } QrCardOpts;
 
 void qrcard_show(const QrCardOpts *o);
@@ -29,4 +30,8 @@ void qrcard_show_tmdb(void (*onClose)(int hasKey, void *ud), void *ud);
 void qrcard_show_trakt(void (*onClose)(int hasKey, void *ud), void *ud);
 /* Settings > Playback > Torrent server: its page (this device only) */
 void qrcard_show_tserver(void (*onClose)(void *ud), void *ud);
+/* Profile editor / Settings > Addons: per-profile AIOStreams manifest URL page */
+void qrcard_show_prof_addon(const char *profileId, void (*onClose)(void *ud), void *ud);
+/* First-login onboarding: optional main-profile AIOStreams mapping for this TV */
+void qrcard_show_prof_addon_onboard(void (*onClose)(void *ud), void *ud);
 #endif

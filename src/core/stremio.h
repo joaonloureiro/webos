@@ -48,6 +48,7 @@ void sb_pull_library(void (*cb)(int changed, void *ud), void *ud);
 void sb_sync_soon(int force);          /* pull if the last one was a while ago (core/sync.c: boards rebuild when it changed) */
 unsigned sb_lib_sync_age(void);        /* ms since the last library pull began (huge when none yet) */
 cJSON *sb_addons(void);                /* the installed addon list (array), including those off on this TV */
+void   sb_addons_invalidate(void);     /* drops cached composed addons and metadata generation */
 int  sb_addon_on(const cJSON *addon);  /* not switched off on this TV ("adOn_<key>") */
 unsigned sb_addons_sig(void);                /* the addons on now for the profile in use, as one number (a switch: the rows that depend on them made again) */
 void sb_addon_key(const cJSON *addon, char *out, size_t cap);  /* its manifest id, or its URL */
@@ -132,10 +133,19 @@ unsigned sb_streams_ex(const char *type, const char *vid, StreamPartCb part, Str
 /* the addons that serve streams for this video, in the user's order (their names); then one of them alone, by that place */
 int sb_stream_addons(const char *type, const char *vid, char (*names)[96], int max);
 unsigned sb_streams_one(const char *type, const char *vid, int which, StreamPartCb part, StreamDoneCb done, void *ud);
+unsigned sb_streams_one_ex(const char *type, const char *vid, int which, StreamPartCb part, StreamDoneCb done, StreamAnsCb ans, void *ud);
+void sb_streams_drop_kept(const char *vid); /* drops Taste's 10-minute probe cache for this video so refreshes hit the network */
 unsigned sb_streams_probe(const char *type, const char *vid, int which, StreamPartCb part, StreamDoneCb done, void *ud); /* the same for Taste's check: the answer kept 10 minutes for the stream list */
 void sb_stream_info(const Stream *s, char *out, size_t cap);
-/* the last played stream of a title/episode */
+/* remembered HTTP stream URL TTL: 2 hours, safely below typical debrid CDN link expiry (e.g. TorBox 3h) */
+#define SB_RESUME_URL_TTL 7200
+/* the last played stream of a title/episode: 0 none/invalid, 1 fresh URL ready to play, 2 expired/missing savedAt (metadata populated for refresh) */
+int  sb_resume_stream_state(const char *id, const char *vid, Stream *out);
 int  sb_resume_stream(const char *id, const char *vid, Stream *out);
+/* marks a remembered stream URL stale (savedAt = 0) while preserving its file fingerprint and bingeGroup */
+void sb_expire_stream(const char *id, const char *vid);
+/* The latest valid choice for another episode of this title, as a hint only, never its URL. */
+int  sb_recent_binge(const char *id, const char *vid, char addon[96], char binge[96]);
 void sb_remember_stream(const char *id, const char *vid, const Stream *s);
 
 /* ---- subtitles ---- */

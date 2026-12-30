@@ -1,6 +1,7 @@
 #include "core/notify.h"
 #include "core/addons.h"
 #include "core/net.h"
+#include "core/profiles.h"
 #include "core/store.h"
 #include "core/json.h"
 #include <stdio.h>
@@ -28,7 +29,8 @@ static int eligible(const cJSON *it) {
 }
 
 /* ---- asking ---- */
-static struct { int busy, pending, gotAny; double retryAt, bootAt; cJSON *eps, *up; void (*changed)(void); int force; } N;
+static struct { int busy, pending, gotAny; double retryAt, bootAt; cJSON *eps, *up; void (*changed)(void); int force; unsigned gen; char profId[12]; } N;
+typedef struct { unsigned gen; int calendar; } NotifyReq;
 static cJSON *node(void) { cJSON *n = store_node("notifs"); return cJSON_IsObject(n) ? n : NULL; }
 static void finish(void) {
   N.busy = 0;
@@ -59,7 +61,10 @@ static void take(const cJSON *metas, int calendar) {
   }
 }
 static void on_answer(int st, const unsigned char *b, size_t n, void *ud) {
-  (void)n; int calendar = (int)(intptr_t)ud; cJSON *j = st == 200 ? net_json(b) : NULL; const cJSON *ms = js_arr(j, "metasDetailed"); if (!ms) ms = js_arr(j, "metas");
+  (void)n; NotifyReq *req = ud; int calendar = req->calendar; unsigned gen = req->gen; free(req);
+  cJSON *j = st == 200 ? net_json(b) : NULL;
+  if (gen != N.gen || strcmp(profiles_active(), N.profId) != 0) { net_json_free(j); return; }
+  const cJSON *ms = js_arr(j, "metasDetailed"); if (!ms) ms = js_arr(j, "metas");
   if (ms && N.eps) { N.gotAny = 1; take(ms, calendar); } else fprintf(stderr, "[notify] a %s catalog didn't answer (%d)\n", calendar ? "calendar" : "new episodes", st);
   net_json_free(j); if (--N.pending <= 0) finish();
 }
@@ -70,7 +75,9 @@ static void ask(void) {
   cJSON_ArrayForEach(it, lib) if (eligible(it) && n < 512) picks[n++] = it;
   if (!n) { fprintf(stderr, "[notify] no series in the library to follow\n"); cJSON *z = cJSON_CreateObject(); cJSON_AddNumberToObject(z, "at", (double)time(NULL)); cJSON_AddItemToObject(z, "eps", cJSON_CreateObject()); cJSON_AddItemToObject(z, "up", cJSON_CreateArray()); store_set_node("notifs", z); return; }
   qsort(picks, (size_t)n, sizeof picks[0], cmp_mtime); if (n > MAXIDS) n = MAXIDS;
-  N.eps = cJSON_CreateObject(); N.up = cJSON_CreateArray(); N.pending = 1; N.gotAny = 0; N.busy = 1; /* (1: held while the requests go out) */
+  cJSON_Delete(N.eps); cJSON_Delete(N.up);
+  N.eps = cJSON_CreateObject(); N.up = cJSON_CreateArray(); N.pending = 1; N.gotAny = 0; N.busy = 1; N.gen++;
+  snprintf(N.profId, sizeof N.profId, "%s", profiles_active()); /* (1: held while the requests go out) */
   cJSON *a = sb_addons(); const cJSON *ad;
   if (a) cJSON_ArrayForEach(ad, a) { if (!sb_addon_on(ad)) continue; char base[SB_ADDON_BASE], aq[SB_ADDON_Q]; addon_base(ad, base, sizeof base); addon_query(ad, aq, sizeof aq);
     const cJSON *cat; cJSON_ArrayForEach(cat, js_arr(js_obj(ad, "manifest"), "catalogs")) {
@@ -82,11 +89,12 @@ static void ask(void) {
       if (!k) continue;
       char ex2[sizeof ids * 3 + 64] = ""; addon_extra_add(ex2, sizeof ex2, kind ? "calendarVideosIds" : "lastVideosIds", ids);
       char url[sizeof ex2 + SB_ADDON_REQ]; addon_url(url, sizeof url, base, "catalog", "series", js_str(cat, "id", ""), ex2); addon_q_add(url, sizeof url, aq);
-      N.pending++; net_get(url, on_answer, (void *)(intptr_t)kind);
+      NotifyReq *req = malloc(sizeof *req); if (!req) continue; req->gen = N.gen; req->calendar = kind;
+      N.pending++; net_get(url, on_answer, req);
       fprintf(stderr, "[notify] asking %s about %d series (%s)\n", addon_name(ad), k, kind ? "coming" : "new episodes"); } }
   if (--N.pending <= 0) finish();
 }
-void notify_refresh(void) { N.force = 1; }
+void notify_refresh(void) { N.gen++; N.busy = 0; N.pending = 0; cJSON_Delete(N.eps); cJSON_Delete(N.up); N.eps = N.up = NULL; N.force = 1; }
 void notify_tick(void (*changed)(void)) {
   N.changed = changed; double t = SDL_GetTicks() / 1000.0; if (!N.bootAt) N.bootAt = t;
   if (N.busy || !sb_signed_in() || t - N.bootAt < 3 || t < N.retryAt) return; /* (a moment after the start: the library pull goes first) */

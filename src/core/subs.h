@@ -20,7 +20,7 @@ const char *subs_lang_canon(const char *code, char *out, size_t cap);
 int  subs_lang_match(const char *a, const char *b);
 const char *subs_lang_name(const char *code);  /* a track's language (eng / en / en-US) in English; NULL when unknown */
 const char *subs_sub_name(const char *code);   /* an OpenSubtitles entry's name (its own codes too: spl, pob, ze...); NULL when unknown */
-typedef struct { char type[16], vid[SB_VID], url[4096], filename[256], hash[24]; double size; int hashable; double fps; } SubQuery; /* fps: the picture's, when known (Auto-sync) */
+typedef struct { char type[16], vid[SB_VID], url[4096], filename[256], hash[24], lang1[16], lang2[16]; double size; int hashable; double fps; } SubQuery; /* fps: the picture's, when known (Auto-sync); lang1/lang2: preferred/fallback languages for OpenSubtitles filtering */
 void subs_list(const char *type, const char *vid, void (*cb)(SubEntry *subs, int n, int ok, void *ud), void *ud);
 void subs_list_q(const SubQuery *q, void (*cb)(SubEntry *subs, int n, int ok, void *ud), void *ud);
 /* The subtitles for a video from every installed subtitles addon that serves its type and id (declared at all: movies

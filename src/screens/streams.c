@@ -43,7 +43,7 @@ static struct {
   int filter, chipIdx; int chips[MAXG + 1]; int nchips; QT chipsX;
   const Stream *items[MAXITEMS]; int itemGroup[MAXITEMS], kind[MAXITEMS]; int n, idx; QT listY; Nudge nudge; FPill pill;
   float itemH[MAXITEMS], itemY[MAXITEMS], headY[MAXITEMS]; int laid; double nwAt[MAXITEMS]; double enterAt; /* the rows rise in one after another from here (opening, a new filter) */
-  const Stream *seen[MAXITEMS]; int nseen; char bestSum[192], resumeSum[192]; int bestShown;
+  const Stream *seen[MAXITEMS]; int nseen; char bestSum[192], resumeSum[192]; int bestShown; Stream resumeRaw; int resumeStale;
   /* the tabs: the focus highlight and the current tab's underline glide from tab to tab (in the row's own x) */
   FPill chipPill; QT ulX, ulW; int ulOn;
   Tween phA, msgA, spA; /* the waiting rows, the "none" words and the spinner fade in and out (never pop) */
@@ -89,7 +89,24 @@ static void add(const Stream *arr, int n, int gIdx, const char *gName, int resum
   count_redo();
   if (S.open) { render_chips(); rebuild(); }
 }
-static void on_part(StreamGroup *g, int gi, void *ud) { if ((unsigned)(uintptr_t)ud == S.tok) add(g->items, g->n, gi + 1, g->name, 0); free(g->items); } /* the part is ours: add() keeps copies */
+static void on_part(StreamGroup *g, int gi, void *ud) {
+  if ((unsigned)(uintptr_t)ud == S.tok) {
+    if (S.resumeStale && S.groups[0].resume && S.groups[0].n > 0 && g->n > 0) {
+      const Stream *cands[PER_ADDON]; int nc = g->n < PER_ADDON ? g->n : PER_ADDON;
+      for (int i = 0; i < nc; i++) cands[i] = &g->items[i];
+      const Stream *m = best_pick_same_file(cands, nc, &S.resumeRaw, 1);
+      if (m) {
+        S.resumeRaw = *m;
+        S.groups[0].items[0] = *m;
+        snprintf(S.groups[0].items[0].name, sizeof S.groups[0].items[0].name, "%s", T("Resume last stream"));
+        S.resumeStale = 0;
+        { BestRate br; memset(&br, 0, sizeof br); best_rate(&S.resumeRaw, NULL, -1, 100, &br); snprintf(S.resumeSum, sizeof S.resumeSum, "%s", br.sum); }
+      }
+    }
+    add(g->items, g->n, gi + 1, g->name, 0);
+  }
+  free(g->items); /* the part is ours: add() keeps copies */
+}
 static void on_any(int pending, int count, void *ud) { if ((unsigned)(uintptr_t)ud != S.tok) return; S.pend = pending; S.asked = count; } /* (with it, an addon's answer is read whole, not its first 40: add() keeps PER_ADDON) */
 static void on_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud != S.tok) return; S.loading = 0; if (S.open) rebuild(); }
 static int key(int k);
@@ -101,6 +118,7 @@ static Screen sheet = { NULL, NULL, key, tick, draw, NULL, NULL, NULL };
 static float sheet_x(void) { return app_rtl() ? 0 : SB_W - SW; }
 static char emptyNote[200]; /* said instead of "No streams found." (an episode that has not aired) */
 void streams_empty_note(const char *t) { snprintf(emptyNote, sizeof emptyNote, "%s", t ? t : ""); }
+void streams_invalidate(void) { S.key[0] = 0; }
 void streams_show(const char *type, const char *id, const char *vid, const char *title, const char *epLabel) {
   emptyNote[0] = 0;
   char k[160]; snprintf(k, sizeof k, "%s|%s", type, vid);
@@ -114,7 +132,9 @@ void streams_show(const char *type, const char *id, const char *vid, const char 
   if (!strcmp(k, S.key) && (S.loading || S.ng) && app_now() - S.t < 600) { render_chips(); rebuild(); return; }
   snprintf(S.key, sizeof S.key, "%s", k); S.t = app_now(); S.n = 0; S.idx = 0; S.nseen = 0; S.bestShown = 0; groups_clear(); snprintf(S.type, sizeof S.type, "%s", type); snprintf(S.id, sizeof S.id, "%s", id); snprintf(S.vid, sizeof S.vid, "%s", vid);
   S.filter = -1; S.chipIdx = 0; S.nchips = 0; S.tok++; S.loading = 1; qt_set(&S.chipsX, 0); qt_set(&S.listY, 0);
-  Stream r; if (sb_resume_stream(id, vid, &r)) { Stream x = r; /* (it keeps its addon: played again, it is remembered as that addon's, not as "Last used") */ snprintf(x.name, sizeof x.name, "%s", T("Resume last stream")); S.resumeSum[0] = 0; { BestRate br; memset(&br, 0, sizeof br); best_rate(&r, NULL, -1, 100, &br); snprintf(S.resumeSum, sizeof S.resumeSum, "%s", br.sum); } /* its specs laid out as the best fit's are */
+  S.resumeStale = 0; memset(&S.resumeRaw, 0, sizeof S.resumeRaw);
+  Stream r; int rs = sb_resume_stream_state(id, vid, &r);
+  if (rs > 0) { S.resumeRaw = r; S.resumeStale = (rs == 2); Stream x = r; /* (it keeps its addon: played again, it is remembered as that addon's, not as "Last used") */ snprintf(x.name, sizeof x.name, "%s", T("Resume last stream")); S.resumeSum[0] = 0; { BestRate br; memset(&br, 0, sizeof br); best_rate(&r, NULL, -1, 100, &br); snprintf(S.resumeSum, sizeof S.resumeSum, "%s", br.sum); } /* its specs laid out as the best fit's are */
     add(&x, 1, 0, T("Last used"), 1); }
   else rebuild();
   S.pend = S.asked = 0; S.left[0] = S.leftOld[0] = 0; tween_set(&S.leftA, 0); /* (a new list: its own count) */
@@ -132,6 +152,11 @@ void streams_close(int instant) {
 }
 static void play(int i) { const Stream *s = S.items[i]; fpill_press(&S.pill);
   if (overP && player_open()) { streams_close(0); hub_close(); player_zap_begin(); player_quiet_next(); } /* (over the picture: the switch fades through black as the channel keys do) */
+  if (S.kind[i] == R_RESUME) {
+    if (S.resumeStale) player_refresh_stream(&S.resumeRaw, S.type, S.id, S.vid, 0);
+    else app_play(&S.resumeRaw, S.type, S.id, S.vid, 0);
+    return;
+  }
   app_play(s, S.type, S.id, S.vid, 0); }
 /* the best pick's details: the row grows into a panel that hugs the stream's own words (every line as the addon wrote
    it, wrapped, nothing cut), on the sheets' glass; a long one scrolls with Up/Down */

@@ -365,7 +365,8 @@ int main(void) {
     CHK(res.act == SUBPICK_NONE && res.done == 1, "hash-matched pob with Portugal label disqualified when pob wanted");
   }
 
-  /* 18. Remembered playable PT-BR PGS track allowed even when unrelated English text exists */
+  /* 18. Playable PT-BR PGS track selected automatically even when unrelated English text exists;
+         when both PT-BR text and PT-BR PGS exist, PT-BR text still wins */
   {
     SubPickEmb emb[2] = {
       mk_emb(0, "eng", "English", 1, 0, 0, 1),
@@ -375,13 +376,25 @@ int main(void) {
     in.emb = emb; in.nEmb = 2; in.embKnown = 1;
     SubPickResult res;
     subpick_decide(&in, &res);
-    CHK(res.act == SUBPICK_NONE && res.done == 1, "unremembered PGS still skipped when text tracks exist and no matching text track");
+    CHK(res.act == SUBPICK_EMB && res.embIdx == 1 && res.done == 1,
+        "playable PT-BR PGS selected automatically despite unrelated English text track");
 
     in.pref.kind = SUBPREF_EMB;
     snprintf(in.pref.lang, sizeof in.pref.lang, "pob");
     snprintf(in.pref.name, sizeof in.pref.name, "Brazil PGS");
     subpick_decide(&in, &res);
     CHK(res.act == SUBPICK_EMB && res.embIdx == 1 && res.done == 1, "remembered playable PT-BR PGS selected despite unrelated text track");
+
+    SubPickEmb both[3] = {
+      mk_emb(0, "eng", "English", 1, 0, 0, 1),
+      mk_emb(1, "pt-BR", "Brazil PGS", 3, 0, 0, 1),
+      mk_emb(2, "pt-BR", "Brazil SRT", 1, 0, 0, 1)
+    };
+    in.pref.kind = SUBPREF_NONE; in.pref.lang[0] = 0; in.pref.name[0] = 0;
+    in.emb = both; in.nEmb = 3;
+    subpick_decide(&in, &res);
+    CHK(res.act == SUBPICK_EMB && res.embIdx == 2 && res.done == 1,
+        "embedded PT-BR text wins over embedded PT-BR PGS when both exist");
   }
 
   printf(bad ? "test_subpick: %d FAILED\n" : "test_subpick: all passed\n", bad);

@@ -12,6 +12,8 @@
 #include "core/httpd.h"
 #include "core/tmdb.h"
 #include "core/trakt.h"
+#include "core/profaddon.h"
+#include "core/profiles.h"
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -25,7 +27,7 @@
 #define CODE_PX 64     /* a code to type */
 static Screen *under; /* the overlay it opened over (the streams sheet) */
 static struct {
-  int open, closing, done; QrCardOpts o; char title[256], sub[400], url[600], shown[600], doneTitle[200], doneSub[300];
+  int open, closing, done; QrCardOpts o; char title[256], sub[400], url[600], shown[600], doneTitle[200], doneSub[300], closeLabel[64];
   Timer1 in, out, tick; double nextPoll, closeAt; float h, subLines, doneSubLines;
 } Q;
 
@@ -82,7 +84,7 @@ static void draw(void) {
     float qx = cx - 140;
     if (!Q.url[0] || !qr_draw(Q.url, qx, yy, 280, 18, 10)) { gfx_rrect(qx, yy, 280, 280, 18, WHITE_A(255)); text_draw_wrapped(T("No internet connection"), cx, yy + 140 - text_line_height(24), 240, 2, 24, 600, RGB(0x16, 0x14, 0x1d), 0, ALIGN_CENTER, p_lh()); }
     yy += 280;
-    { const char *cl = T("Close"); float kw = 38 + 10 + text_width(cl, 22, 600, 0); key_hint(cx - kw / 2, yy + 18 + 19, K_OK, cl, WHITE_A(209), 0); }
+    { const char *cl = Q.closeLabel[0] ? Q.closeLabel : T("Close"); float kw = 38 + 10 + text_width(cl, 22, 600, 0); key_hint(cx - kw / 2, yy + 18 + 19, K_OK, cl, WHITE_A(209), 0); }
   } else {
     text_draw(Q.title, cx, yy, 38, 700, WHITE_A(255), -0.4f, w, ALIGN_CENTER); yy += text_line_height(38) + 12;
     if (Q.sub[0]) text_draw_wrapped(Q.sub, cx, yy, w, 6, 24, 400, WHITE_A(214), 0, ALIGN_CENTER, p_lh());
@@ -92,7 +94,7 @@ static void draw(void) {
       gfx_rrect(qx, yy, 280, 280, 18, WHITE_A(255)); text_draw_wrapped(T("No internet connection"), cx, yy + 140 - text_line_height(24), 240, 2, 24, 600, RGB(0x16, 0x14, 0x1d), 0, ALIGN_CENTER, p_lh()); }
     yy += 280;
     if (Q.shown[0]) text_draw(Q.shown, cx, yy + 18, 23, 400, WHITE_A(191), 0, w, ALIGN_CENTER); yy += 18 + text_line_height(23);
-    { const char *cl = T("Close"); float kw = 38 + 10 + text_width(cl, 22, 600, 0); key_hint(cx - kw / 2, yy + 18 + 19, K_OK, cl, WHITE_A(209), 0); } /* the way out: the remote's OK */
+    { const char *cl = Q.closeLabel[0] ? Q.closeLabel : T("Close"); float kw = 38 + 10 + text_width(cl, 22, 600, 0); key_hint(cx - kw / 2, yy + 18 + 19, K_OK, cl, WHITE_A(209), 0); } /* the way out: the remote's OK */
   }
   gfx_scale_pop(); gfx_offset_pop(); gfx_opacity_pop();
 }
@@ -103,7 +105,8 @@ void qrcard_show(const QrCardOpts *o) {
   snprintf(Q.title, sizeof Q.title, "%s", o->title ? o->title : ""); snprintf(Q.sub, sizeof Q.sub, "%s", o->sub ? o->sub : "");
   snprintf(Q.url, sizeof Q.url, "%s", o->url ? o->url : ""); if (Q.url[0]) httpd_url_shown(Q.url, Q.shown, sizeof Q.shown);
   snprintf(Q.doneTitle, sizeof Q.doneTitle, "%s", o->doneTitle ? o->doneTitle : ""); snprintf(Q.doneSub, sizeof Q.doneSub, "%s", o->doneSub ? o->doneSub : "");
-  Q.o.title = Q.o.sub = Q.o.url = Q.o.doneTitle = Q.o.doneSub = NULL; /* the caller's strings may not live on */
+  snprintf(Q.closeLabel, sizeof Q.closeLabel, "%s", o->closeLabel ? o->closeLabel : "");
+  Q.o.title = Q.o.sub = Q.o.url = Q.o.doneTitle = Q.o.doneSub = Q.o.closeLabel = NULL; /* the caller's strings may not live on */
   layout(); timer_start(&Q.in, 0.3f); Q.nextPoll = app_now() + POLL;
   sglass_bake(&glass, SB_W / 2 - CW / 2, SB_H / 2 - Q.h / 2, CW, Q.h); /* where it settles */
   if (app_overlay != &card) under = app_overlay; app_overlay = &card;
@@ -143,4 +146,52 @@ void qrcard_show_trakt(void (*onClose)(int hasKey, void *ud), void *ud) {
   o.check = trakt_check; o.doneTitle = T("Id saved"); o.doneSub = T("Ratings, their spread and people\xe2\x80\x99s comments now come from Trakt"); o.doneHold = 1.6f;
   o.onClose = trakt_closed;
   qrcard_show(&o); tk.cb = onClose; tk.ud = ud; tk.gen = trakt_generation();
+}
+static unsigned paGen0;
+static char paSess[24];
+static void (*paUserClose)(void *ud);
+static void *paUserUd;
+static int pa_check(void *ud) {
+  (void)ud;
+  if (profaddon_gen() == paGen0) return 0;
+  char an[64] = ""; int clr = 0; profaddon_last_result(an, sizeof an, &clr);
+  snprintf(Q.doneSub, sizeof Q.doneSub, "%s", clr ? T("Using account addons") : an);
+  return 1;
+}
+static void pa_closed(void *ud) {
+  (void)ud;
+  if (paSess[0]) { profaddon_end_phone(paSess); paSess[0] = 0; }
+  void (*cb)(void *) = paUserClose; void *u = paUserUd;
+  paUserClose = NULL; paUserUd = NULL;
+  if (cb) cb(u);
+}
+static void show_prof_addon(const char *profileId, int onboard, void (*onClose)(void *ud), void *ud) {
+  const char *pid = (profileId && *profileId) ? profileId : profiles_active();
+  char newSess[24] = "", suf[80] = "", url[600] = "";
+  profaddon_begin_phone(pid, newSess, sizeof newSess);
+  snprintf(suf, sizeof suf, "/addon?p=%s&s=%s", pid, newSess);
+  httpd_url(suf, url, sizeof url);
+  paGen0 = profaddon_gen();
+  const Profile *p = profiles_get(pid);
+  char pnm[64] = "", title[96] = "Profile AIOStreams";
+  if (onboard) snprintf(title, sizeof title, "%s", "AIOStreams for this TV");
+  else if (p && p->name[0]) { profiles_short(p->name, pnm, sizeof pnm); snprintf(title, sizeof title, "AIOStreams \xc2\xb7 %s", pnm); }
+  QrCardOpts o; memset(&o, 0, sizeof o);
+  o.title = title;
+  o.sub = onboard
+    ? "Optional: scan with your phone to map this TV\xe2\x80\x99s main profile to its own AIOStreams URL. Press OK or Back to skip and use your account addons."
+    : "Scan with your phone and paste this profile\xe2\x80\x99s AIOStreams manifest URL";
+  o.url = url;
+  o.check = pa_check; o.doneTitle = T("Saved"); o.doneSub = ""; o.doneHold = 1.6f;
+  o.onClose = pa_closed; o.ud = NULL;
+  if (onboard) o.closeLabel = T("Skip");
+  qrcard_show(&o);
+  snprintf(paSess, sizeof paSess, "%s", newSess);
+  paUserClose = onClose; paUserUd = ud;
+}
+void qrcard_show_prof_addon(const char *profileId, void (*onClose)(void *ud), void *ud) {
+  show_prof_addon(profileId, 0, onClose, ud);
+}
+void qrcard_show_prof_addon_onboard(void (*onClose)(void *ud), void *ud) {
+  show_prof_addon(PROF_MAIN, 1, onClose, ud);
 }

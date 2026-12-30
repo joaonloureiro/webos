@@ -87,7 +87,9 @@ static char fromStartOnce[160];
 void app_play_from_start(const Item *it) {
   CwInfo ci; const char *vid = it->videoId[0] ? it->videoId : (lib_cw_info(it, &ci) ? ci.vid : it->id);
   snprintf(fromStartOnce, sizeof fromStartOnce, "%s|%s", it->id, vid);
-  Stream st; if (sb_resume_stream(it->id, vid, &st)) { app_play(&st, it->type, it->id, vid, 1); return; }
+  Stream st; int rs = sb_resume_stream_state(it->id, vid, &st);
+  if (rs == 1) { app_play(&st, it->type, it->id, vid, 1); return; }
+  if (rs == 2) { player_refresh_stream(&st, it->type, it->id, vid, 1); return; }
   if (best_on()) { fprintf(stderr, "[app] from the beginning: no stream kept for %s on this TV, the best one from the start\n", vid); player_cast_best(it->type, it->id, vid, 0); return; } /* (none kept here, watched elsewhere: the best stream, straight in, as Play does) */
   if (it->ep) { extern void detail_open_streams(const char *vid); detail_open_streams(vid); return; }
   DetailParams p; memset(&p, 0, sizeof p); p.it = *it; if (strcmp(vid, it->id)) snprintf(p.it.videoId, sizeof p.it.videoId, "%s", vid); p.openStreams = 1; app_go(SCR_DETAIL, &p, 0);
@@ -911,28 +913,37 @@ void app_open_external(const char *url, const char *name) {
   QrCardOpts o; memset(&o, 0, sizeof o); o.title = T("Open on another device"); o.sub = nm[0] ? nm : NULL; o.url = url; qrcard_show(&o);
 }
 void app_play(const Stream *s, const char *type, const char *id, const char *vid, int fromStart);
+static int cw_known_video(const Item *it) { return it->videoId[0] && (strcmp(it->type, "series") || strcmp(it->videoId, it->id)); }
+static int cw_next_on(void) { return strcmp(store_get("bingeWatch", "true"), "false") && strcmp(store_get("enableNextVideo", "true"), "false"); }
+static int cw_binge(const Item *it, char addon[96], char binge[96]) {
+  return !strcmp(it->type, "series") && sb_recent_binge(it->id, it->videoId, addon, binge);
+}
 void app_open_item(const Item *it) {
   if (live_type(it->type)) { /* a channel: straight to a stream that sends a picture (All channels: its page) */
     if (!strcmp(it->id, LIVE_ALL_ID)) { hub_open(0, NULL); return; } /* the live hub */
     const Item *row = NULL; int n = (SCR == SCR_HOME || SCR == SCR_DISC) ? board_row_items(it->id, &row) : 0; live_start(it, row, n, 0); return; }
-  if (it->cw) { Stream st; if (sb_resume_stream(it->id, it->videoId, &st)) { app_play(&st, it->type, it->id, it->videoId, 0); return; }
-    /* nothing kept on this TV (watched on a phone, the web, another TV, or the kept one no longer good): with best stream
-       on, the best stream straight in, as the title page's Play, at the account's place (a new episode from its start);
-       a series only with its episode known, else the title page as before */
-    if (best_on() && it->videoId[0] && (strcmp(it->type, "series") || strcmp(it->videoId, it->id))) {
-      fprintf(stderr, "[app] Continue Watching: no stream kept for %s on this TV, the best one\n", it->videoId); player_choose_best(it->type, it->id, it->videoId); return; } }
+  if (it->cw) { Stream st; int rs = sb_resume_stream_state(it->id, it->videoId, &st);
+    if (rs == 1) { app_play(&st, it->type, it->id, it->videoId, 0); return; }
+    if (rs == 2) { player_refresh_stream(&st, it->type, it->id, it->videoId, 0); return; }
+    if (cw_known_video(it)) {
+      char addon[96], binge[96];
+      if (cw_next_on() && cw_binge(it, addon, binge)) {
+        player_choose_binge(it->type, it->id, it->videoId, addon, binge, best_on()); return; }
+      if (best_on()) {
+        fprintf(stderr, "[app] Continue Watching: no stream kept for %s on this TV, the best one\n", it->videoId); player_choose_best(it->type, it->id, it->videoId); return; } } }
   DetailParams p; memset(&p, 0, sizeof p); p.it = *it; p.openStreams = it->cw && it->newEp && it->videoId[0]; app_go(SCR_DETAIL, &p, 0); /* a new episode: its streams at once */
 }
 /* whether OK on this card goes straight to playing (as app_open_item does it): a channel (not All channels); a Continue
-   Watching card with its stream kept on this TV, or with best stream on and its episode known. Worked out again only when
+   Watching card with its stream kept, a previous release to match, or with best stream on and its episode known. Worked out again only when
    the card changes or the player closes (the kept stream's check is not for every frame) */
 int app_ok_plays(const Item *it) {
-  static char kid[SB_ID * 2 + 8]; static int last, po = -1; char k[sizeof kid]; int p = player_open();
-  snprintf(k, sizeof k, "%s|%s|%d|%d", it->id, it->videoId, it->cw, best_on()); if (!strcmp(k, kid) && p == po) return last; snprintf(kid, sizeof kid, "%s", k); po = p;
+  static char kid[SB_ID + SB_VID + 56]; static int last, po = -1; char k[sizeof kid]; int p = player_open();
+  snprintf(k, sizeof k, "%s|%s|%d|%d|%d|%u", it->id, it->videoId, it->cw, best_on(), cw_next_on(), store_serial()); if (!strcmp(k, kid) && p == po) return last; snprintf(kid, sizeof kid, "%s", k); po = p;
   if (live_type(it->type)) return last = strcmp(it->id, LIVE_ALL_ID) != 0;
   if (!it->cw) return last = 0;
-  Stream st; if (sb_resume_stream(it->id, it->videoId, &st)) return last = 1;
-  return last = best_on() && it->videoId[0] && (strcmp(it->type, "series") || strcmp(it->videoId, it->id)); }
+  Stream st; if (sb_resume_stream_state(it->id, it->videoId, &st) > 0) return last = 1;
+  char addon[96], binge[96];
+  return last = cw_known_video(it) && (best_on() || (cw_next_on() && cw_binge(it, addon, binge))); }
 /* Play from Home (Settings, Playback, under the best stream): on Home, OK on a title plays it (where OK already plays,
    as before; a film its best stream; a series the episode it is at, else its page opens and plays its Play once it
    knows the episode), and holding OK opens the title's page, not its menu. Channels as always. Discover's For you

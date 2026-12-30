@@ -6,6 +6,7 @@
 #include "screens/settings.h"
 #include "screens/whos.h"
 #include "core/profiles.h"
+#include "core/profaddon.h"
 #include "ui/face.h"
 #include "screens/homeedit.h"
 #include "screens/pstudio.h"
@@ -141,6 +142,17 @@ static void set_act(Setting *s, const char *k, const char *lb, const char *ds) {
 static int addon_opts(void) {
   int n = 0; cJSON *l = sb_addons(); const cJSON *a;
   set_act(&addonS[n++], "__sync", "Sync addons now", "Fetch your addon list from your account");
+  {
+    char an[64]; int only = 1; int has = profaddon_info(profiles_active(), an, sizeof an, &only);
+    if (has) {
+      set_act(&addonS[n], "__profAddon", "Profile AIOStreams", "");
+      snprintf(addonS[n].ds, sizeof addonS[n].ds, "%s  \xc2\xb7  %s", an, only ? "Profile only" : "With account addons");
+      addonS[n].raw = 1;
+      n++;
+    } else {
+      set_act(&addonS[n++], "__profAddon", "Profile AIOStreams", "Map this profile to its own AIOStreams URL from your phone");
+    }
+  }
   if (l) cJSON_ArrayForEach(a, l) { const cJSON *m = js_obj(a, "manifest"); const char *nm = js_str(m, "name", ""); if (!*nm || n >= 40) continue;
     char key[160], ak[150]; sb_addon_key(a, ak, sizeof ak); snprintf(key, sizeof key, "adOn_%s", ak);
     Setting *s = &addonS[n++]; set_s(s, key, nm, "", OO, 2, "true"); s->raw = 1;
@@ -149,6 +161,7 @@ static int addon_opts(void) {
       const char *lb = !strcmp(x, "movie") ? T("Movies") : !strcmp(x, "series") ? T("Series") : T(cap);
       size_t L = strlen(ds); snprintf(ds + L, sizeof ds - L, "%s%s", first ? (L ? "   " : "") : " · ", lb); first = 0; }
     if (js_bool(js_obj(m, "behaviorHints"), "adult", 0)) { size_t L = strlen(ds); snprintf(ds + L, sizeof ds - L, "%s%s", L ? "   " : "", T("Adult content")); } /* the manifest's own warning */
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(a, "_profAddon"))) { size_t L = strlen(ds); snprintf(ds + L, sizeof ds - L, "%sProfile addon", L ? "  \xc2\xb7  " : ""); }
     if (sb_addon_on(a)) snprintf(s->ds, sizeof s->ds, "%s", ds);
     else if (profiles_on() && profiles_count() > 1 && profiles_get(profiles_active()) && profiles_get(profiles_active())->name[0]) { char nm[64]; profiles_short(profiles_get(profiles_active())->name, nm, sizeof nm); snprintf(s->ds, sizeof s->ds, "%s", T1("Off for {name} only", "name", nm)); } /* (off for this person: their other profiles keep it) */
     else snprintf(s->ds, sizeof s->ds, "%s", T("Off on this TV only")); } /* (one profile: it stays this TV's choice) */
@@ -249,7 +262,7 @@ static void ts_row(void) { const char *v = store_get("torrentServer", ""); set_a
 static void ts_closed(void *ud) { (void)ud; play_layout(); S.dirty = 1; }
 static void play_layout(void) {
   int on = strcmp(store_get("bgTrailer", "true"), "false") != 0, n = 0;
-  playS[n++] = playBase[4]; if (best_on() && !home_rows_only()) playS[n++] = playBase[15]; /* (Play from Home: under the best stream, while it is on) */ playS[n++] = playBase[1]; /* (picture size, the next episode card and skip intro: in the Player studio, its row above) */ { const TvCaps *tc = best_caps(); if (tc && tc->dv) playS[n++] = playBase[7]; }
+  playS[n++] = playBase[4]; if (best_on()) playS[n++] = playBase[16]; if (best_on() && !home_rows_only()) playS[n++] = playBase[15]; /* (Stream order + Play from Home: under the best stream, while it is on) */ playS[n++] = playBase[1]; /* (picture size, the next episode card and skip intro: in the Player studio, its row above) */ { const TvCaps *tc = best_caps(); if (tc && tc->dv) playS[n++] = playBase[7]; }
   playS[n++] = playBase[13]; /* torrents: how they connect, where they download, then their USB cache, last */
   ts_row(); playS[n++] = playBase[14];
   iUsb = n; playS[n++] = playBase[5]; /* the USB cache, last */
@@ -286,17 +299,19 @@ static void build(void) {
   set_s(&playBase[3], "bgTrailer", "Trailers on Home", "A title's trailer plays once you rest on it a moment", OO, 2, look_def("bgTrailer"));
   set_s(&lookB[3], "trailerPlace", "Where", "Behind Home fills the screen; In the poster grows the poster you rest on", TRP, 2, look_def("trailerPlace")); lookB[3].sub = 1;
   set_s(&playBase[4], "autoBest", "Play the best stream automatically", "", OO, 2, "false");
+  { static const Opt BO[] = { { "origin", "Origin ranking" }, { "addon", "Addon order" } };
+    set_s(&playBase[16], "bestOrder", "Stream order", "Addon order picks the first compatible stream in your addon\xe2\x80\x99s own sorting (e.g. AIOStreams)", BO, 2, "origin"); playBase[16].sub = 1; }
   set_s(&playBase[15], "playFromHome", "Play from Home", "OK on a poster starts it at once; hold OK for its page", OO, 2, "false"); playBase[15].sub = 1;
   set_s(&playBase[7], "dv7Convert", "Dolby Vision for Blu-ray copies", "Their picture is converted on this TV so it shows in Dolby Vision, not HDR10", OO, 2, "true");
   set_s(&playBase[6], "bgTrailerVol", "Volume", "The sound comes up softly to this level", SVOL, 10, look_def("bgTrailerVol")); playBase[6].sub = 1; /* (shown right under the trailers while they are on: play_layout; drawn as theirs, set in) */
   usb_row();
   /* the subtitle languages, beside the audio one (how subtitles look: Player Studio) */
   set_s(&audS[1], "subsLang", "Default subtitles", "Chosen by itself when a film starts", LANG_OPTS, NLANGOPTS, "eng");
-  set_s(&audS[2], "subsFallbackLang", "Fallback subtitles", "Tried only when the default language has no verified match", LANG_OPTS, NLANGOPTS, "");
+  set_s(&audS[2], "subsFallbackLang", "Fallback subtitles", "Tried when the default language has no match", LANG_OPTS, NLANGOPTS, "");
   { static const Opt SM[] = { { "all", "All subtitles" }, { "forced", "Forced only" } }; /* (PR #50: forced tracks are the lines in another language and the signs) */
     set_s(&audS[3], "subsMode", "Subtitle preference", "Forced only: just the lines in another language and the signs, from a forced track", SM, 2, "all"); }
-  { static const Opt SP[] = { { "verified", "Matched to file" }, { "legacy", "Any language match" } };
-    set_s(&audS[4], "subsAutoPolicy", "Automatic subtitles", "Matched to file stays off when external subtitles cannot be verified for this file", SP, 2, "verified"); }
+  { static const Opt SP[] = { { "legacy", "Any language match" }, { "verified", "Matched to file" } };
+    set_s(&audS[4], "subsAutoPolicy", "Automatic subtitles", "Matched to file stays off when external subtitles cannot be verified for this file", SP, 2, "legacy"); }
   /* a subtitle height kept as one of the old six steps carries over to the % the player and its studio use */
   if (!store_get("subsPosPct", "")[0]) { static const int OLD[6] = { 3, 8, 13, 18, 23, 28 }; int i = atoi(store_get("subsPosition", "1")); char b[8]; snprintf(b, sizeof b, "%d", OLD[i < 0 || i > 5 ? 1 : i]); store_set("subsPosPct", b); }
   /* the audio language: Original (the film's own track, as it starts) first and by default, then a language, picked by
@@ -385,7 +400,7 @@ static void sync_now(void) { toast(T("Syncing…"), 1500, NULL); sb_pull_library
 static int ab_busy(const Setting *o) { return !strcmp(o->k, "autoBest") && best_speed_busy(); }
 static void on_speed(int ok, double mbps, void *ud) { (void)mbps; (void)ud;
   if (!ok) { toast(T("Could not check the connection. Try again in a moment"), 2600, NULL); return; }
-  store_set("autoBest", "true"); toast(T1("Your connection: {n} Mbps. Play now starts the best stream", "n", store_get("netMbps", "0")), 3800, NULL); }
+  store_set("autoBest", "true"); play_layout(); S.dirty = 1; toast(T1("Your connection: {n} Mbps. Play now starts the best stream", "n", store_get("netMbps", "0")), 3800, NULL); }
 int settings_apply_pref(const char *k, const char *v) {
   if (!strcmp(store_get(k, ""), v)) return 0;
   if (!strcmp(k, "autoBest") && !strcmp(v, "true") && !best_on()) { if (!best_speed_busy()) { best_caps_probe(NULL, NULL); best_speed_run(on_speed, NULL); } return 1; } /* (on only once this TV's line is measured, as here) */
@@ -455,7 +470,7 @@ static float right_w(const Setting *o, int focused) { /* what sits right of the 
 #define DS_PX 26     /* a setting's description: 26 px on 34 px lines, at most 3 lines */
 #define DS_LH 34.0f
 /* the words under a row: only About's rows and the best stream's (its connection measured) keep them */
-static int keep_ds(const Setting *o) { return (o >= supS && o < supS + sizeof supS / sizeof *supS) || !strcmp(o->k, "autoBest") || !strcmp(o->k, "__tserver") || !strcmp(o->k, "__homeEdit") || !strcmp(o->k, "__pstudio") || (!strncmp(o->k, "adOn_", 5) && !strcmp(store_get(o->k, "true"), "false")); } /* (Home Studio: its one line under it; an addon switched off: whose it is off for) */
+static int keep_ds(const Setting *o) { return (o >= supS && o < supS + sizeof supS / sizeof *supS) || !strcmp(o->k, "autoBest") || !strcmp(o->k, "__tserver") || !strcmp(o->k, "__profAddon") || !strcmp(o->k, "__homeEdit") || !strcmp(o->k, "__pstudio") || (!strncmp(o->k, "adOn_", 5) && !strcmp(store_get(o->k, "true"), "false")); } /* (Home Studio: its one line under it; an addon switched off: whose it is off for) */
 static int ds_lines(const Setting *o) { if (!o->ds[0] || !keep_ds(o)) return 0; int n = text_wrap_count(o->raw ? o->ds : T(o->ds), CLW - 48 - right_w(o, 0), 3, DS_PX, 400, 0); return n < 1 ? 1 : n; }
 static unsigned hash_s(const char *s, unsigned h) { while (*s) h = h * 31 + (unsigned char)*s++; return h; }
 /* what a row draws beside its words, measured once: again when the layout is redone, its value or the language
@@ -542,6 +557,7 @@ static void go_preview(const Cat *c, float x, float y, float w, float h) {
   int ok = c->go == 1 ? pstudio_demo_draw(x, y, w, h, 18, 1) : homeedit_demo_draw(x, y, w, h, 18, 1);
   if (!ok) { gfx_rrect(x, y, w, h, 18, RGBA(28, 26, 36, 255)); icon_draw(c->ic, x + w / 2 - 36, y + h / 2 - 36, 72, WHITE_A(120)); } /* (open, or no offscreen pictures: its sign) */
   gfx_ring(x, y, w, h, 18, 1.5f, WHITE_A(36)); if (S.zone != 2) hit_add(x, y, w, h, go_hit, NULL, 0, 0); }
+static void on_prof_addon_closed(void *ud) { (void)ud; set_count(addonS, addon_opts()); S.dirty = 1; }
 static int key(int k) {
   if (k == K_OK) hl_press(S.zone == 0 ? &S.hc : S.zone == 2 ? &S.hp : &S.ho);
   if (S.zone == 2) { Setting *o = &cats[S.cat].opts[S.idx];
@@ -602,6 +618,7 @@ static int key(int k) {
       if (!strcmp(op->k, "__traktOff")) { trakt_key_clear(); relang(); toast(T("The Trakt id is gone"), 2000, NULL); return 1; }
       if (!strcmp(op->k, "__keys")) { settings_open_keys(); return 1; }
       if (!strcmp(op->k, "__tserver")) { qrcard_show_tserver(ts_closed, NULL); return 1; }
+      if (!strcmp(op->k, "__profAddon")) { qrcard_show_prof_addon(profiles_active(), on_prof_addon_closed, NULL); return 1; }
       if (!strncmp(op->k, "__prof:", 7)) { int i = (int)(op - cat->opts); if (i >= 0 && i < PROF_MAX + 2 && pcFd[i] > 0) whos_edit_from(op->k + 7, pcFx[i], pcFy[i], pcFd[i]); else whos_edit(op->k + 7); return 1; }
       if (!strcmp(op->k, "__profAdd")) { whos_edit(NULL); return 1; }
       if (!strcmp(op->k, "__lookList")) { lookList = 1; play_layout(); S.idx = 0; S.dirty = 1; return 1; } /* the plain list, in place (Back: the two rows again) */
@@ -622,7 +639,9 @@ static void tick(float dt) {
     if (S.zone == 2 && S.cat < ncat && S.idx < cats[S.cat].n && cats[S.cat].opts) want = fminf(COLH, (PKY - WY) + cats[S.cat].opts[S.idx].nopts * 72.0f - 4 + 30); /* (choices open over it: the panel as tall as they are) */ /* (every page: the panel as tall as what it holds, the column's height at most: a longer page scrolls in it) */ tween_set(&pnH, want); (void)dt; } /* (at once: the panel is the page's size the moment it shows, never growing or shrinking in view) */
   { extern int welcome_covers(void); int g = ncat ? cats[S.shown].go : 0; if (!welcome_covers()) { if (g != 1) pstudio_demo_free(); if (g != 2) homeedit_demo_free(); } } /* (a big picture only while its page shows; the guide over Settings may be drawing them) */
   ab_tick();
-  { static unsigned ph; static char pa[12]; if (profiles_list_hash() != ph || strcmp(pa, profiles_active())) { ph = profiles_list_hash(); snprintf(pa, sizeof pa, "%s", profiles_active()); set_count(profS, prof_opts()); S.dirty = 1; } } /* a profile made, renamed or gone */
+  { static unsigned ph, paSeen; static char pa[12];
+    if (profiles_list_hash() != ph || strcmp(pa, profiles_active())) { ph = profiles_list_hash(); snprintf(pa, sizeof pa, "%s", profiles_active()); set_count(profS, prof_opts()); set_count(addonS, addon_opts()); S.dirty = 1; }
+    if (profaddon_gen() != paSeen) { paSeen = profaddon_gen(); set_count(addonS, addon_opts()); S.dirty = 1; } } /* a profile made, renamed or gone, or its custom addon updated */
   if (usb_serial() != usbSeen) { usb_row(); play_layout(); S.dirty = 1; } /* a drive came or went, or its switch moved */
   if (update_serial() != aboutSeen) { for (int i = 0; i < ncat; i++) if (cats[i].opts == supS) { cats[i].n = about_opts(); if (S.cat == i && S.idx >= cats[i].n) S.idx = cats[i].n - 1; } S.dirty = 1; } /* the update moved on: its rows follow */
   { int fr = (S.zone == 1 || S.zone == 2) && S.cat == S.shown && S.idx < cats[S.shown].n && S.idx < MAXROWS && pv_kind(&cats[S.shown].opts[S.idx]) ? S.idx : -1; if (fr != pvFocusRow) { pvFocusRow = fr; pvFocusAt = app_now(); if (fr >= 0) pvKindFocusAt[pv_kind(&cats[S.shown].opts[fr])] = pvFocusAt; } } /* (a preview row focused: its scene plays from here) */

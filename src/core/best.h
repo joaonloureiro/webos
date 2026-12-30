@@ -51,6 +51,12 @@ int  best_rate(const Stream *s, const TvCaps *c, double mbps, double durMin, Bes
 /* the pick among n streams: the panel's own resolution first, then lower ones, each only among streams the line
    carries, and in each the ones whose sound plays here before the DTS / TrueHD-only ones; NULL when nothing is left. c NULL = the kept caps (or a 1080p panel), mbps < 0 = the measured speed */
 const Stream *best_pick(const Stream *const *list, int n, double durMin, const TvCaps *c, double mbps, BestRate *out);
+/* First compatible matching release the line can carry; never an unrelated stream. */
+const Stream *best_pick_binge(const Stream *const *list, int n, const char *addon, const char *binge, double durMin, const TvCaps *c, double mbps, BestRate *out);
+/* Exact same file match (hash, filename+size, filename, binge+size, title+name); never switches releases. */
+const Stream *best_pick_same_file(const Stream *const *list, int n, const Stream *want, int preferFreshUrl);
+/* First compatible stream in the addon's own order (quality/sorting left to the addon, e.g. AIOStreams). */
+const Stream *best_pick_order(const Stream *const *list, int n, double durMin, const TvCaps *c, double mbps, BestRate *out);
 /* the running time used for bitrates: the title's own, else 45 min an episode, 110 a film */
 int  best_dur(const cJSON *meta, const char *type);
 /* the text a stream is read from (name or addon, title, file name), as the player reads it */
@@ -75,8 +81,11 @@ void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, Be
    the call. Returns a token for best_choose_cancel. */
 typedef void (*BestStatusCb)(const char *text, void *ud);
 typedef void (*BestDoneCb)(const Stream *s, const BestRate *r, void *ud);
+typedef void (*BestRefreshCb)(const Stream *s, int totalStreams, void *ud);
 void best_set_langs(const char *audio, const char *subs); /* the user's languages: streams in them first, ones naming only others last */
 unsigned best_choose(const char *type, const char *vid, int durMin, BestStatusCb status, BestDoneCb done, void *ud);
+unsigned best_choose_binge(const char *type, const char *vid, int durMin, const char *addon, const char *binge, int allowFallback, BestStatusCb status, BestDoneCb done, void *ud);
+unsigned best_refresh_stream(const char *type, const char *vid, const Stream *want, int preferFreshUrl, BestStatusCb status, BestRefreshCb done, void *ud);
 void best_choose_cancel(unsigned tok);
 void best_skip(const char *url);       /* a stream that failed to play: left out of the next choices (until the app restarts) */
 

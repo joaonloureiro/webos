@@ -333,15 +333,42 @@ int subs_hash_of(const char *url, char out[24], double *size) {
   return ok;
 }
 
-/* ---- the built-in OpenSubtitles list: asked with file hints when known, English first, then by name, 12 per language (hash matches always kept) ---- */
+/* ---- the built-in OpenSubtitles list: asked with file hints when known, preferred languages first, 12 per language (hash matches always kept) ---- */
 typedef struct { void (*cb)(SubEntry *, int, int, void *); void *ud; SubQuery q; int hasQ; } ListReq;
-static int cmp_os(const void *a, const void *b) { const SubEntry *x = a, *y = b; int xe = !strcmp(x->lang, "eng"), ye = !strcmp(y->lang, "eng"); if (xe != ye) return ye - xe; int c = strcmp(x->name, y->name); return c ? c : x->n - y->n; }
+static void norm_lang_tag(const char *s, char *out, size_t cap) {
+  if (!cap) return;
+  size_t i = 0;
+  for (; s && s[i] && i + 1 < cap; i++) {
+    char c = s[i];
+    if (c == '_') c = '-';
+    else if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    out[i] = c;
+  }
+  out[i] = 0;
+}
+static int is_pt_br_tag(const char *l) { return !strcmp(l, "pob") || !strcmp(l, "pb") || !strcmp(l, "pt-br") || !strcmp(l, "ptbr") || !strcmp(l, "por-br"); }
+static int is_pt_pt_tag(const char *l) { return !strcmp(l, "pt-pt") || !strcmp(l, "ptpt") || !strcmp(l, "por-pt") || !strcmp(l, "pt-eu"); }
+static int is_es_la_tag(const char *l) { return !strcmp(l, "spl") || !strcmp(l, "es-419") || !strcmp(l, "es-la") || !strcmp(l, "es-mx") || !strcmp(l, "spa-419"); }
+static int is_es_es_tag(const char *l) { return !strcmp(l, "es-es") || !strcmp(l, "spa-es"); }
+static int os_lang_ok(const char *cand, const char *want) {
+  if (!want || !*want || !subs_lang_match(cand, want)) return 0;
+  char c[24], w[24]; norm_lang_tag(cand, c, sizeof c); norm_lang_tag(want, w, sizeof w);
+  if (is_pt_br_tag(w) && is_pt_pt_tag(c)) return 0;
+  if (is_es_la_tag(w) && is_es_es_tag(c)) return 0;
+  return 1;
+}
+static int cmp_os(const void *a, const void *b) { const SubEntry *x = a, *y = b; if (x->order != y->order) return x->order - y->order; int c = strcmp(x->name, y->name); return c ? c : x->n - y->n; }
 static void on_list(int st, const unsigned char *b, size_t n, void *ud) {
   (void)n; ListReq *r = ud; cJSON *j = st >= 200 && st < 300 ? net_json(b) : NULL; const cJSON *arr = js_arr(j, "subtitles"), *s;
   SubEntry *out = calloc(256, sizeof *out); int no = 0; char langs[64][24]; int per[64], nl = 0;
+  int hasFilter = (r->q.lang1[0] || r->q.lang2[0]) ? 1 : 0;
   if (arr) cJSON_ArrayForEach(s, arr) { if (no >= 256) break; const char *url = js_str(s, "url", NULL); char lang[24]; snprintf(lang, sizeof lang, "%s", js_str(s, "lang", "")); for (char *p = lang; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32; if (!*lang || !url || strlen(url) >= sizeof out->url) continue;
+    int m1 = os_lang_ok(lang, r->q.lang1), m2 = os_lang_ok(lang, r->q.lang2);
+    if (hasFilter && !m1 && !m2) continue;
     SubEntry tmp; memset(&tmp, 0, sizeof tmp); snprintf(tmp.lang, sizeof tmp.lang, "%s", lang); snprintf(tmp.label, sizeof tmp.label, "%s", js_str(s, "label", ""));
-    snprintf(tmp.url, sizeof tmp.url, "%s", url); snprintf(tmp.addon, sizeof tmp.addon, "OpenSubtitles"); tmp.from = SUB_FALLBACK; tmp.order = 999; subs_entry_facts(&tmp, s);
+    snprintf(tmp.url, sizeof tmp.url, "%s", url); snprintf(tmp.addon, sizeof tmp.addon, "OpenSubtitles"); tmp.from = SUB_FALLBACK;
+    tmp.order = m1 ? 0 : m2 ? 1 : !strcmp(lang, "eng") ? 2 : 3;
+    subs_entry_facts(&tmp, s);
     if (!r->q.hash[0]) tmp.hm = 0;
     int li = -1; for (int i = 0; i < nl; i++) if (!strcmp(langs[i], lang)) li = i; if (li < 0 && nl < 64) { li = nl++; snprintf(langs[li], sizeof langs[li], "%s", lang); per[li] = 0; } if (li < 0) continue;
     if (++per[li] > 12 && !tmp.hm) continue; tmp.n = per[li];

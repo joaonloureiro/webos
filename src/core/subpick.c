@@ -407,16 +407,11 @@ static void scan_ext_list(const SubPickInput *in, int list, const SubEntry *arr,
 }
 
 static int pick_embedded(const SubPickInput *in, const char *wantLang, const char *prefName) {
-  int hasText = 0;
-  for (int i = 0; i < in->nEmb; i++)
-    if (in->emb[i].kind == 1 || in->emb[i].kind == 2) { hasText = 1; break; }
-
   int best = -1, bestTier = 0, bestPref = 0, bestNonPic = 0, bestSdh = 1;
   for (int i = 0; i < in->nEmb; i++) {
     const SubPickEmb *t = &in->emb[i];
     if (!t->playable) continue;
     int pref = (prefName && *prefName && !strcmp(t->name, prefName)) ? 1 : 0;
-    if (t->kind == 3 && hasText && !pref) continue;
     if (!in->wantForced && t->forced) continue;
     if (in->wantForced && !t->forced) continue;
     if (!in->wantForced && subpick_commentary(t->name)) continue;

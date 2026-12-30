@@ -1,4 +1,5 @@
 #include "core/httpd.h"
+#include "core/addons.h"
 #include "core/app.h"
 #include "core/i18n.h"
 #include <stdio.h>
@@ -23,7 +24,7 @@
 #define MSG_NOSIGNAL 0   /* the Mac: SO_NOSIGPIPE on each socket instead */
 #endif
 #define IDLE_SEC (15 * 60)
-#define MAX_REQ 8192     /* a request line and its headers (a pasted link can be long); anything longer is not one of ours */
+#define MAX_REQ 16384    /* a request line and its headers (a pasted AIOStreams URL can be several KB); anything longer is not one of ours */
 #define MAX_CONN 8
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -33,6 +34,8 @@ static struct { int seq; char text[2100]; } typed; static struct { int seq; char
 static struct { int seq; char url[2100]; } plink; /* a playback link sent from the page: the TV plays it at once */
 static unsigned hits;
 static int (*keyFn)(const char *key), (*traktFn)(const char *key), (*tsFn)(const char *key);
+static int (*addonFn)(const char *pid, const char *sess, const char *url, int only, char *msg, size_t msgCap);
+static int (*addonInfoFn)(const char *pid, const char *sess, char *profName, size_t ncap, char *curAddon, size_t acap, int *only);
 
 /* the pages speak the app's language: its translations of these, taken when a screen asks for the server
    (the server thread never reads the dictionaries, which a language change rebuilds) */
@@ -184,20 +187,61 @@ static void note_page(Buf *b) {
     "var d=document.body;d.classList.remove(\"go\");void d.offsetWidth;d.classList.add(\"go\");"
     "x.onload=function(){s.textContent="); js(b, pt("Sent")); b_s(b, ";};x.onerror=function(){s.textContent="); js(b, pt("Can\xe2\x80\x99t reach the TV")); b_s(b, ";};x.send();}"
     "setTimeout(function(){document.body.classList.add(\"go\");},250);q.addEventListener(\"input\",function(){clearTimeout(t);t=setTimeout(send,300);});</script></body></html>"); }
-static void handle(int fd) {
-  char req[MAX_REQ + 1]; size_t got = 0;
+static void addon_page(Buf *b, const char *pid, const char *sess, const char *profName, const char *curAddon, int only) {
+  head(b, "Profile AIOStreams");
+  b_s(b, "<style>.chk{margin-top:16px;display:flex;align-items:center;gap:10px;max-width:520px;color:#d6d2e4;font-size:15px;text-align:left;cursor:pointer}"
+    ".chk input{width:20px;height:20px;flex:0 0 auto;accent-color:var(--a)}.btns{display:flex;gap:12px;flex-wrap:wrap;justify-content:center}"
+    ".sec{background:#242033;color:#d6d2e4}.pill{display:inline-block;margin:0 0 18px;padding:7px 14px;border-radius:99px;background:#1c1828;color:#d6d2e4;font-size:14px}</style>");
+  b_s(b, "<h1>Profile AIOStreams"); if (profName && *profName) { b_s(b, " \xe2\x80\x94 "); hx(b, profName); } b_s(b, "</h1>");
+  if (curAddon && *curAddon) {
+    b_s(b, "<div class=\"pill\">Connected: <strong>"); hx(b, curAddon); b_s(b, "</strong> ("); b_s(b, only ? "profile only" : "with account addons"); b_s(b, ")</div>");
+  } else {
+    b_s(b, "<div class=\"pill\">Using main account addons</div>");
+  }
+  b_s(b, "<p>Paste the AIOStreams profile manifest URL (or any Stremio addon manifest.json). It stays on this TV only.</p>");
+  b_s(b, "<input id=\"u\" dir=\"ltr\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" inputmode=\"url\" placeholder=\"https://.../manifest.json\">");
+  b_s(b, "<label class=\"chk\"><input id=\"o\" type=\"checkbox\""); if (only) b_s(b, " checked");
+  b_s(b, "><span>Isolate profile (hide main account addons)</span></label>");
+  b_s(b, "<div class=\"btns\"><button id=\"b\">"); hx(b, pt("Save")); b_s(b, "</button>");
+  if (curAddon && *curAddon) b_s(b, "<button id=\"r\" type=\"button\" class=\"sec\">Use account addons</button>");
+  b_s(b, "</div><small id=\"s\"></small><script>"
+    "var u=document.getElementById(\"u\"),o=document.getElementById(\"o\"),s=document.getElementById(\"s\"),r=document.getElementById(\"r\"),"
+    "pid="); js(b, pid ? pid : ""); b_s(b, ",sess="); js(b, sess ? sess : ""); b_s(b, ";"
+    "function send(urlVal){s.textContent="); js(b, pt("Checking\xe2\x80\xa6")); b_s(b, ";var x=new XMLHttpRequest();"
+    "x.open(\"GET\",location.pathname+\"/set?p=\"+encodeURIComponent(pid)+\"&s=\"+encodeURIComponent(sess)+\"&url=\"+encodeURIComponent(urlVal)+\"&only=\"+(o.checked?\"1\":\"0\"));"
+    "x.onload=function(){s.textContent=x.responseText||(x.status<300?"); js(b, pt("Saved. You can close this page.")); b_s(b, ":\"Could not save addon.\");};"
+    "x.onerror=function(){s.textContent="); js(b, pt("Can\xe2\x80\x99t reach the TV")); b_s(b, ";};x.send();}"
+    "document.getElementById(\"b\").onclick=function(){var v=u.value.trim();if(!v){s.textContent=\"Paste a manifest URL first.\";return;}send(v);};"
+    "if(r)r.onclick=function(){send(\"\");};"
+    "u.addEventListener(\"keydown\",function(e){if(e.keyCode===13)document.getElementById(\"b\").click();});"
+    "</script></body></html>");
+}
+static void handle_req(int fd, char *req) {
+  size_t got = 0;
   while (got < MAX_REQ) { ssize_t r = recv(fd, req + got, MAX_REQ - got, 0); if (r <= 0) break; got += (size_t)r; req[got] = 0; if (strstr(req, "\r\n\r\n") || strstr(req, "\n\n")) break; }
   req[got] = 0;
   char *sp1 = strchr(req, ' '), *sp2 = sp1 ? strchr(sp1 + 1, ' ') : NULL;
   if (!sp1 || !sp2 || strncmp(req, "GET ", 4)) { reply(fd, 404, NULL, NULL, 0); return; }
   *sp2 = 0; char *target = sp1 + 1, *q = strchr(target, '?'); if (q) *q++ = 0;
-  /* /t/<token>, then nothing, /q, /tmdb, /tmdb/set, /trakt or /trakt/set */
+  /* /t/<token>, then nothing, /q, /tmdb, /tmdb/set, /trakt, /trakt/set, /addon or /addon/set */
   const char *rest = NULL;
   if (!strncmp(target, "/t/", 3) && strlen(target) >= 19 && !strncmp(target + 3, tok, 16)) {
     rest = target + 19;
-    if (*rest && strcmp(rest, "/q") && strcmp(rest, "/p") && strcmp(rest, "/tmdb") && strcmp(rest, "/tmdb/set") && strcmp(rest, "/trakt") && strcmp(rest, "/trakt/set") && strcmp(rest, "/ts") && strcmp(rest, "/ts/set") && strcmp(rest, "/note") && strcmp(rest, "/note/set")) rest = NULL; }
+    if (*rest && strcmp(rest, "/q") && strcmp(rest, "/p") && strcmp(rest, "/tmdb") && strcmp(rest, "/tmdb/set") && strcmp(rest, "/trakt") && strcmp(rest, "/trakt/set") && strcmp(rest, "/ts") && strcmp(rest, "/ts/set") && strcmp(rest, "/note") && strcmp(rest, "/note/set") && strcmp(rest, "/addon") && strcmp(rest, "/addon/set")) rest = NULL; }
   if (!rest) { if (!strncmp(target, "/t/", 3) || !strcmp(target, "/")) { Buf b = { 0 }; pthread_mutex_lock(&mu); stale_page(&b); pthread_mutex_unlock(&mu); reply(fd, 404, "Content-Type: text/html; charset=utf-8\r\n", b.p, b.n); free(b.p); } else reply(fd, 404, NULL, NULL, 0); return; }
-  if (strcmp(rest, "/q") && strcmp(rest, "/p") && strcmp(rest, "/tmdb/set") && strcmp(rest, "/trakt/set") && strcmp(rest, "/ts/set") && strcmp(rest, "/note/set")) { pthread_mutex_lock(&mu); hits++; pthread_mutex_unlock(&mu); } /* a code was opened */
+  if (strcmp(rest, "/q") && strcmp(rest, "/p") && strcmp(rest, "/tmdb/set") && strcmp(rest, "/trakt/set") && strcmp(rest, "/ts/set") && strcmp(rest, "/note/set") && strcmp(rest, "/addon/set")) { pthread_mutex_lock(&mu); hits++; pthread_mutex_unlock(&mu); } /* a code was opened */
+  if (!strcmp(rest, "/addon/set")) {
+    char *raw = malloc(SB_ADDON_BASE); char pid[24] = "", sess[32] = "", ob[8] = "1", msg[256] = "";
+    if (!raw) { reply(fd, 500, NULL, NULL, 0); return; }
+    qparam(q, "p", pid, sizeof pid); qparam(q, "s", sess, sizeof sess);
+    qparam(q, "url", raw, SB_ADDON_BASE); qparam(q, "only", ob, sizeof ob);
+    int only = strcmp(ob, "0") != 0;
+    pthread_mutex_lock(&mu); int (*fn)(const char *, const char *, const char *, int, char *, size_t) = addonFn; pthread_mutex_unlock(&mu);
+    int ok = fn ? fn(pid, sess, raw, only, msg, sizeof msg) : 0;
+    free(raw);
+    reply(fd, ok ? 200 : 400, "Content-Type: text/plain; charset=utf-8\r\n", msg, strlen(msg));
+    return;
+  }
   if (!strcmp(rest, "/ts/set")) { char key[1024]; qparam(q, "key", key, sizeof key); pthread_mutex_lock(&mu); int (*fn)(const char *) = tsFn; pthread_mutex_unlock(&mu); reply(fd, fn && fn(key) ? 204 : 400, NULL, NULL, 0); return; }
   if (!strcmp(rest, "/tmdb/set") || !strcmp(rest, "/trakt/set")) {
     char key[1024]; qparam(q, "key", key, sizeof key);
@@ -214,9 +258,25 @@ static void handle(int fd) {
     char raw[4200], t[2100]; qparam(q, "text", raw, sizeof raw); clean_text(raw, t, sizeof t);
     pthread_mutex_lock(&mu); typed.seq++; snprintf(typed.text, sizeof typed.text, "%s", t); pthread_mutex_unlock(&mu);
     reply(fd, 204, NULL, NULL, 0); return; }
+  char pid[24] = "", sess[32] = "", pnm[64] = "", cur[64] = ""; int only = 1;
+  if (!strcmp(rest, "/addon")) {
+    qparam(q, "p", pid, sizeof pid); qparam(q, "s", sess, sizeof sess);
+    pthread_mutex_lock(&mu); int (*ifn)(const char *, const char *, char *, size_t, char *, size_t, int *) = addonInfoFn; pthread_mutex_unlock(&mu);
+    if (!ifn || !ifn(pid, sess, pnm, sizeof pnm, cur, sizeof cur, &only)) {
+      Buf sb = { 0 }; pthread_mutex_lock(&mu); stale_page(&sb); pthread_mutex_unlock(&mu);
+      reply(fd, 404, "Content-Type: text/html; charset=utf-8\r\n", sb.p, sb.n); free(sb.p);
+      return;
+    }
+  }
   Buf b = { 0 };
-  pthread_mutex_lock(&mu); if (!strcmp(rest, "/tmdb")) tmdb_page(&b); else if (!strcmp(rest, "/trakt")) trakt_page(&b); else if (!strcmp(rest, "/ts")) ts_page(&b); else if (!strcmp(rest, "/note")) note_page(&b); else search_page(&b); pthread_mutex_unlock(&mu);
+  pthread_mutex_lock(&mu); if (!strcmp(rest, "/tmdb")) tmdb_page(&b); else if (!strcmp(rest, "/trakt")) trakt_page(&b); else if (!strcmp(rest, "/ts")) ts_page(&b); else if (!strcmp(rest, "/note")) note_page(&b); else if (!strcmp(rest, "/addon")) addon_page(&b, pid, sess, pnm, cur, only); else search_page(&b); pthread_mutex_unlock(&mu);
   reply(fd, 200, "Content-Type: text/html; charset=utf-8\r\n", b.p, b.n); free(b.p);
+}
+static void handle(int fd) {
+  char *req = malloc(MAX_REQ + 1);
+  if (!req) { reply(fd, 500, NULL, NULL, 0); return; }
+  handle_req(fd, req);
+  free(req);
 }
 static void *conn_main(void *arg) {
   int fd = (int)(size_t)arg;
@@ -300,7 +360,8 @@ int httpd_url(const char *suffix, char *out, size_t cap) {
 void httpd_url_shown(const char *url, char *out, size_t cap) {
   const char *t = strstr(url, "/t/"); if (!t) { snprintf(out, cap, "%s", url); return; }
   const char *e = t + 3; while ((*e >= '0' && *e <= '9') || (*e >= 'a' && *e <= 'f')) e++;
-  snprintf(out, cap, "%.*s/t/\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2%s", (int)(t - url), url, e);
+  const char *q = strchr(e, '?'); int el = q ? (int)(q - e) : (int)strlen(e);
+  snprintf(out, cap, "%.*s/t/\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2%.*s", (int)(t - url), url, el, e);
 }
 int httpd_play_link(int since, char *out, size_t cap) { pthread_mutex_lock(&mu); int s = plink.seq; if (s > since && out && cap) snprintf(out, cap, "%s", plink.url); pthread_mutex_unlock(&mu); return s; }
 int httpd_note(int since, char *out, size_t cap) { pthread_mutex_lock(&mu); int s = noted.seq; if (s > since && out && cap) snprintf(out, cap, "%s", noted.text); pthread_mutex_unlock(&mu); return s; }
@@ -311,3 +372,5 @@ unsigned httpd_hits(void) { pthread_mutex_lock(&mu); unsigned h = hits; pthread_
 void httpd_set_key_handler(int (*fn)(const char *key)) { pthread_mutex_lock(&mu); keyFn = fn; pthread_mutex_unlock(&mu); }
 void httpd_set_trakt_handler(int (*fn)(const char *key)) { pthread_mutex_lock(&mu); traktFn = fn; pthread_mutex_unlock(&mu); }
 void httpd_set_ts_handler(int (*fn)(const char *key)) { pthread_mutex_lock(&mu); tsFn = fn; pthread_mutex_unlock(&mu); }
+void httpd_set_addon_handler(int (*fn)(const char *pid, const char *sess, const char *url, int only, char *msg, size_t msgCap)) { pthread_mutex_lock(&mu); addonFn = fn; pthread_mutex_unlock(&mu); }
+void httpd_set_addon_info(int (*fn)(const char *pid, const char *sess, char *profName, size_t ncap, char *curAddon, size_t acap, int *only)) { pthread_mutex_lock(&mu); addonInfoFn = fn; pthread_mutex_unlock(&mu); }

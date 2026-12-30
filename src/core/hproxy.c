@@ -337,6 +337,7 @@ static void *serve(void *a) {
         if (e.tap && !c.head && !c.pl) c.tapId = id;
         st = net_pipe_sync(go, hdrs, c.head, on_hdr, on_body, &c, 60);
         if (c.tapSt) { e.tap->close(c.tapSt); c.tapSt = NULL; }
+        if (c.viaFin && !c.retry && (!c.sent || (c.sniff && st == 0))) c.retry = 1;
         if (!c.retry) break;
         free(c.buf); fprintf(stderr, "[hproxy] the address it led to answered %d: from the start again\n", c.status); pthread_mutex_lock(&mu); for (int i = 0; i < NENT; i++) if (ents[i].id == id) ents[i].fin[0] = 0; pthread_mutex_unlock(&mu); }
       if (e.tap && !c.failed && c.sent && c.status >= 200 && c.status < 300 && strcmp(c.base, target) && strncmp(c.base, "http://127.0.0.1", 16)) { pthread_mutex_lock(&mu); for (int i = 0; i < NENT; i++) if (ents[i].id == id) snprintf(ents[i].fin, sizeof ents[i].fin, "%s", c.base); pthread_mutex_unlock(&mu); } /* (a debrid link's redirect: each seek asked it again, a second or two each) */

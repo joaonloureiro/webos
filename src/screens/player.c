@@ -1,5 +1,6 @@
 #include "core/taste.h"
 #include "screens/player.h"
+#include "screens/streams.h"
 #include "core/traktwatch.h"
 #include "screens/board.h"
 #include "core/scrobble.h"
@@ -154,7 +155,7 @@ static struct {
   int extTry, embKnown, embWaitOver, sameWaitOver, extWaitOver; double extRetryAt, embWaitAt, sameWaitAt, extWaitAt; /* sameWait: a show's addon file, its addon's list awaited (10 s at most) */
   /* the stream as its addon gave it (headers, group, file facts); the subtitles addons installed for this video, the
      language chosen in their tab */
-  Stream st; int nSubAddons; char subLang[24]; unsigned ytTok;
+  Stream st; int nSubAddons; char subLang[24]; unsigned ytTok; int refreshed;
   /* the addons' subtitles (the stream's own, then each subtitles addon's), apart from the built-in list in ext */
   SubEntry *adx; int nAdx, adxLoading, adxTry; double adxRetryAt;
   /* tray */ struct { int kind; /* 0 none 1 eps 2 src 3 aud 4 subs 5 epsrc */ char tabs[40][48]; int ntabs, tab, seasonList[40], season; int zone; /* 0 row 1 tabs 2 cols */ TItem row[MAXROW]; int n, idx, onBtn; TCol cols[4]; int ncols, c, r[4]; char title[300], epvid[SB_VID]; int backIdx, backTab; Mo open, openA; float ox, oy; Mo rowX, tabsX, colY[4], ringX, ringY, ringA, plY[4], plA[4]; float ringW, ringH; int loading; int armed; } tray;
@@ -714,8 +715,8 @@ static int picWait; /* (the automatic choice waits for the picture decoders to b
 static void auto_sub_(void) {
   if (P.autoSubDone || strcmp(P.curSub, "off")) return;
   const cJSON *sp = show_pref(); const char *pk = js_str(sp, "sk", ""), *pn = js_str(sp, "sn", "");
-  int pic = 0, txt = 0;
-  for (int i = 0; i < P.nEmb && i < SB_EMB_MAX; i++) { if (embKind[i] == 3) pic = 1; else if (embKind[i]) txt = 1; }
+  int pic = 0;
+  for (int i = 0; i < P.nEmb && i < SB_EMB_MAX; i++) if (embKind[i] == 3) { pic = 1; break; }
   SubPickEmb embArr[SB_EMB_MAX];
   int nEmb = P.nEmb < SB_EMB_MAX ? P.nEmb : SB_EMB_MAX;
   for (int j = 0; j < nEmb; j++) {
@@ -731,7 +732,7 @@ static void auto_sub_(void) {
                        (pics_ours(j) || (!P.dts.conv && (tv_has_text(P.emb[j].idx) || pics_lg() || (!strcmp(pk, "emb") && *pn && !strcmp(P.emb[j].name, pn)))));
   }
   SubPickInput in; memset(&in, 0, sizeof in);
-  in.mode = !strcmp(store_get("subsAutoPolicy", "verified"), "legacy") ? SUBPICK_LEGACY : SUBPICK_SAFE;
+  in.mode = !strcmp(store_get("subsAutoPolicy", "legacy"), "verified") ? SUBPICK_SAFE : SUBPICK_LEGACY;
   in.wantForced = want_forced();
   in.wantLang = want_sub();
   in.fallbackLang = store_get("subsFallbackLang", "");
@@ -744,7 +745,7 @@ static void auto_sub_(void) {
   in.streamUrl = P.url;
   in.emb = embArr; in.nEmb = nEmb;
   in.embKnown = P.embKnown; in.embWaitOver = P.embWaitOver;
-  in.picDecodersPending = (pic && (!txt || (!strcmp(pk, "emb") && *pn)) && P.mkvTracksOk && mkv && pics_here() && !picsubs_known()) ? 1 : 0;
+  in.picDecodersPending = (pic && P.mkvTracksOk && mkv && pics_here() && !picsubs_known()) ? 1 : 0;
   in.ext = P.ext; in.nExt = P.nExt; in.extLoading = P.extLoading;
   in.adx = P.adx; in.nAdx = P.nAdx; in.adxLoading = P.adxLoading;
   in.extWaitOver = P.extWaitOver; in.sameWaitOver = P.sameWaitOver;
@@ -816,6 +817,8 @@ static void load_ext_subs(int n) { if (!P.type[0] || !P.vid[0] || P.isTrailer) r
   P.extTry = n; unsigned tok = subpick_gate_next(&subGate);
   SubQuery q; memset(&q, 0, sizeof q); snprintf(q.type, sizeof q.type, "%s", P.type); snprintf(q.vid, sizeof q.vid, "%s", P.vid); snprintf(q.url, sizeof q.url, "%s", P.url);
   snprintf(q.filename, sizeof q.filename, "%s", P.st.filename); snprintf(q.hash, sizeof q.hash, "%s", P.st.hash); q.size = P.st.size > 0 ? P.st.size : P.size; q.hashable = hashable(P.url);
+  snprintf(q.lang1, sizeof q.lang1, "%s", want_sub());
+  snprintf(q.lang2, sizeof q.lang2, "%s", store_get("subsFallbackLang", ""));
   subs_list_q(&q, on_subs, (void *)(uintptr_t)tok); }
 static void load_addon_subs(int n) { if (!P.type[0] || !P.vid[0] || P.isTrailer || getenv("SB_PLAY_SUBS")) return;
   P.adxTry = n; unsigned tok = subpick_gate_next(&adxGate); P.nSubAddons = subs_addons_for(P.type, P.vid);
@@ -2340,7 +2343,7 @@ static void zap_shade(void) {
   if (!P.open || P.closing || P.failed) zapOn = 0;
   zapF += zapOn ? dt / 0.15f : -dt / 0.3f; /* (down quickly at the switch, up as soon as the new picture runs) */ zapF = zapF < 0 ? 0 : zapF > 1 ? 1 : zapF;
   if (zapF > 0.003f) { float k = zapF * zapF * (3 - 2 * zapF); gfx_rect(0, 0, SB_W, SB_H, BLACK_A((int)(255 * k))); } }
-static char nextSrc[120]; static int nextDl; /* (set just before a play: player_next_src) */
+static char nextSrc[120]; static int nextDl, nextRefreshed; /* (set just before a play: player_next_src / refresh) */
 void player_next_src(const char *label, int downloaded) { snprintf(nextSrc, sizeof nextSrc, "%s", label ? label : ""); nextDl = downloaded; }
 static void play_stream(const Stream *s, const char *vid, double startAt) {
   { extern int app_behind(void); if (app_behind()) awayHold = 0; } /* (a play started while behind, a phone's: it plays on) */
@@ -2348,7 +2351,7 @@ static void play_stream(const Stream *s, const char *vid, double startAt) {
   if (!can_play(s)) { toast(T("Couldn’t start the torrent engine"), 2500, NULL); return; }
   if (P.open && P.started && !P.closing && !P.isTrailer) { fprintf(stderr, "[player] another stream: the last one's run closed for the reports\n"); film_ctx(); } /* (a stream switched to mid-film: each stream's own run, never two mixed) */
   int adopt = AD.on && !strcmp(AD.src, s->url) && !P.open; AD.on = 0;
-  prepare(vid, startAt, 1); P.quiet = quietNext || adopt; quietNext = 0; P.adopt = adopt; adoptFull = adopt && AD.w >= SB_W - 1 && AD.h >= SB_H - 1; if (adopt) { mo_set(&P.artA, 0); growR[0] = AD.x; growR[1] = AD.y; growR[2] = AD.w; growR[3] = AD.h; growRad = AD.r > 0 ? AD.r : 26; } /* (switching channels: no art, the corner pill alone says it tunes) */
+  prepare(vid, startAt, 1); P.refreshed = nextRefreshed; nextRefreshed = 0; P.quiet = quietNext || adopt; quietNext = 0; P.adopt = adopt; adoptFull = adopt && AD.w >= SB_W - 1 && AD.h >= SB_H - 1; if (adopt) { mo_set(&P.artA, 0); growR[0] = AD.x; growR[1] = AD.y; growR[2] = AD.w; growR[3] = AD.h; growRad = AD.r > 0 ? AD.r : 26; } /* (switching channels: no art, the corner pill alone says it tunes) */
   snprintf(P.src, sizeof P.src, "%s", nextSrc); P.srcDl = nextDl; nextSrc[0] = 0; nextDl = 0; /* (this play's source line, or none: set once prepare has made the play's state) */
   if (!strcmp(P.type, "other")) { memcpy(trSubs, trNext, sizeof trSubs); trSubsN = trNextN; snprintf(P.trName, sizeof P.trName, "%.*s", (int)strcspn(s->name, "\n"), s->name); }
   else trSubsN = 0;
@@ -2356,7 +2359,6 @@ static void play_stream(const Stream *s, const char *vid, double startAt) {
   P.st = *s; snprintf(P.url, sizeof P.url, "%s", s->url); snprintf(P.alt, sizeof P.alt, "%s", nextAlt); nextAlt[0] = 0;
   if ((s->hdrs[0] || s->rhdrs[0]) && !strncmp(s->url, "http", 4)) { hproxy_url(s->url, s->hdrs, s->rhdrs, P.url, sizeof P.url); fprintf(stderr, "[player] the stream wants its own headers: through %s\n", P.url); } /* every request for it carries them */
   char info[700]; sb_stream_info(s, info, sizeof info); snprintf(P.sname, sizeof P.sname, "%s", info); snprintf(P.saddon, sizeof P.saddon, "%s", s->addon);
-  if (!P.isTrailer && strcmp(P.type, "other")) sb_remember_stream(P.id, P.vid, s); /* the torrent itself, resolved again next time */
   if (!strncmp(P.url, "ytid:", 5)) { /* a YouTube video: found as the trailers are, behind the title art */
     P.resolving = 1; set_status(""); p2pTok++; P.ytTok = trailer_find(NULL, P.url + 5, 0, on_yt, (void *)(uintptr_t)p2pTok); return; }
   if (!strncmp(P.url, "p2p://", 6)) { /* the engine finds the peers and the file while the title art shows how it goes */
@@ -2365,13 +2367,14 @@ static void play_stream(const Stream *s, const char *vid, double startAt) {
 }
 /* "Play the best stream automatically": the title art comes up at once with one quiet line about the wait, Back
    cancels, and the pick plays through the normal path */
-static unsigned bestTok, bestSess; static double bestPos = -1; /* a phone's playbest: where to start (0 from the start); -1: as a choice on the TV */
+static unsigned bestTok, bestSess; static int bestMatchOnly; static double bestPos = -1; /* a phone's playbest: where to start (0 from the start); -1: as a choice on the TV */
 static void on_best_status(const char *t, void *ud) { if (P.open && !P.closing && !P.started && bestTok && (unsigned)(uintptr_t)ud == bestSess) set_status(t); }
 static void on_best_done(const Stream *s, const BestRate *r, void *ud) {
   if (!P.open || P.closing || P.started || (unsigned)(uintptr_t)ud != bestSess) return; bestTok = 0;
+  if (!s && bestMatchOnly) { snprintf(closeVid, sizeof closeVid, "%s", P.vid); close_player(1, 0); return; }
   if (!s) { fail(T("No stream suits this TV. Pick one from the list")); return; }
   fprintf(stderr, "[best] %s\n", r ? r->sum : ""); if (r) set_status(r->sum);
-  Stream c = *s; double at = bestPos; bestPos = -1; snprintf(autoUrl, sizeof autoUrl, "%s", c.url); /* (its own pick: a format refusal moves on by itself) */ play_stream(&c, P.vid, at > 0 ? at : at == 0 ? -1 : 0); /* (a phone's: its moment, or from the start) */
+  Stream c = *s; double at = bestPos; bestPos = -1; snprintf(autoUrl, sizeof autoUrl, "%s", bestMatchOnly ? "" : c.url); /* (Best fit on: a format refusal moves on by itself) */ play_stream(&c, P.vid, at > 0 ? at : at == 0 ? -1 : 0); /* (a phone's: its moment, or from the start) */
 }
 /* the logo the page showed (its own address, which can differ from the details' one: a translated logo, a board's):
    the player shows that very picture, already loaded, so it always flies in and is never drawn again */
@@ -2403,14 +2406,99 @@ int  player_waiting(void) { return P.open && !P.closing && !P.started && !P.fail
 /* after a failure: the best of the other streams, behind the same art (the failed one is left out) */
 static void try_next(void) {
   fprintf(stderr, "[player] trying the next stream\n"); prepare(P.vid, 0, 0);
-  set_status(T("Choosing the best stream")); bestSess++;
+  set_status(T("Choosing the best stream")); bestSess++; bestMatchOnly = 0;
   bestTok = best_choose(P.type, P.vid, best_dur(P.meta, P.type), on_best_status, on_best_done, (void *)(uintptr_t)bestSess);
 }
 void player_cast_best(const char *type, const char *id, const char *vid, double pos) { player_choose_best(type, id, vid); bestPos = pos > 0 ? pos : 0; }
 void player_choose_best(const char *type, const char *id, const char *vid) {
+  player_choose_binge(type, id, vid, NULL, NULL, 1);
+}
+static struct { int proactive, oldHttpSt, wasWrong; double resumePos; char failMsg[256]; Stream want; } RF;
+static void restore_rf_fail(const char *fallbackMsg) {
+  P.st = RF.want;
+  snprintf(P.url, sizeof P.url, "%s", RF.want.url);
+  char info[700]; sb_stream_info(&RF.want, info, sizeof info);
+  snprintf(P.sname, sizeof P.sname, "%s", info);
+  snprintf(P.saddon, sizeof P.saddon, "%s", RF.want.addon);
+  P.httpSt = RF.oldHttpSt;
+  P.refreshed = 1;
+  fail(RF.failMsg[0] ? RF.failMsg : fallbackMsg);
+}
+static void on_refresh_done(const Stream *s, int totalStreams, void *ud) {
+  if (!P.open || P.closing || P.started || (unsigned)(uintptr_t)ud != bestSess) return;
+  bestTok = 0;
+  if (s) {
+    int changed = strcmp(s->url, RF.want.url) != 0;
+    if (!RF.proactive && !changed && (RF.wasWrong || RF.oldHttpSt == 401 || RF.oldHttpSt == 403 || RF.oldHttpSt == 404 || RF.oldHttpSt == 410)) {
+      fprintf(stderr, "[resume] refresh returned the same URL that failed (http %d, wrong %d): giving up\n", RF.oldHttpSt, RF.wasWrong);
+      restore_rf_fail(T("Playback error"));
+      return;
+    }
+    fprintf(stderr, "[resume] refreshed %s (%s)%s\n", P.vid, s->addon, changed ? ": new URL" : ": same URL");
+    net_led_drop(RF.want.url);
+    net_led_drop(s->url);
+    sb_expire_stream(P.id, P.vid);
+    nextRefreshed = 1;
+    Stream c = *s;
+    play_stream(&c, P.vid, RF.resumePos);
+    return;
+  }
+  if (RF.proactive) {
+    if (totalStreams == 0) {
+      fprintf(stderr, "[resume] refresh got no streams for %s: trying remembered URL once\n", P.vid);
+      nextRefreshed = 1;
+      Stream c = RF.want;
+      play_stream(&c, P.vid, RF.resumePos);
+      return;
+    }
+    sb_expire_stream(P.id, P.vid);
+    toast(T("Previous stream is no longer available"), 3200, NULL);
+    snprintf(closeVid, sizeof closeVid, "%s", P.vid);
+    close_player(1, 0);
+    return;
+  }
+  restore_rf_fail(T("Playback error"));
+}
+void player_refresh_stream(const Stream *want, const char *type, const char *id, const char *vid, int fromStart) {
+  if (!want || !type || !id || !vid) return;
+  bestPos = -1;
+  memset(&RF, 0, sizeof RF);
+  RF.proactive = 1;
+  RF.want = *want;
+  RF.resumePos = fromStart ? -1 : 0;
+  open_title(type, id);
+  prepare(vid, RF.resumePos, 0);
+  set_status(T("Refreshing stream\xe2\x80\xa6"));
+  bestSess++; bestMatchOnly = 0;
+  bestTok = best_refresh_stream(type, P.vid, &RF.want, 1, on_best_status, on_refresh_done, (void *)(uintptr_t)bestSess);
+}
+static int can_refresh_failed(int isFmtRef) {
+  return !P.refreshed && !P.isTrailer && !live_title() && !no_lib() && !P.isP2p && !isFmtRef &&
+         P.id[0] && P.vid[0] && P.st.addon[0] && !strncmp(P.st.url, "http", 4);
+}
+static void try_refresh_failed(const char *reason) {
+  memset(&RF, 0, sizeof RF);
+  RF.proactive = 0;
+  RF.want = P.st;
+  RF.resumePos = P.lastPos > 5 ? P.lastPos : P.startAt;
+  RF.oldHttpSt = P.httpSt;
+  RF.wasWrong = P.wrong > 0;
+  snprintf(RF.failMsg, sizeof RF.failMsg, "%s", reason ? reason : "");
+  fprintf(stderr, "[resume] %s failed (%s, http %d, pos %.0f s): refreshing same file from %s\n",
+          P.vid, RF.failMsg[0] ? RF.failMsg : "?", RF.oldHttpSt, RF.resumePos, RF.want.addon);
+  sb_expire_stream(P.id, P.vid);
+  streams_invalidate();
+  sb_streams_drop_kept(P.vid);
+  net_led_drop(P.st.url);
+  prepare(P.vid, RF.resumePos, 0);
+  set_status(T("Refreshing stream\xe2\x80\xa6"));
+  bestSess++; bestMatchOnly = 0;
+  bestTok = best_refresh_stream(P.type, P.vid, &RF.want, 1, on_best_status, on_refresh_done, (void *)(uintptr_t)bestSess);
+}
+void player_choose_binge(const char *type, const char *id, const char *vid, const char *addon, const char *binge, int allowFallback) {
   bestPos = -1; open_title(type, id); prepare(vid, 0, 0);
-  set_status(T("Choosing the best stream")); bestSess++;
-  bestTok = best_choose(type, P.vid, best_dur(P.meta, type), on_best_status, on_best_done, (void *)(uintptr_t)bestSess);
+  set_status(binge && *binge ? T("Finding the closest source\xe2\x80\xa6") : T("Choosing the best stream")); bestSess++; bestMatchOnly = !allowFallback;
+  bestTok = best_choose_binge(type, P.vid, best_dur(P.meta, type), addon, binge, allowFallback, on_best_status, on_best_done, (void *)(uintptr_t)bestSess);
 }
 /* a channel's name and pictures from its card, for one no addon describes (its details, when they come, take over) */
 void player_reapply_window(void) { if (P.open) apply_aspect(); } /* (the hub gives the picture back) */
@@ -2822,8 +2910,8 @@ void player_tick(float dt) {
   if (vs == VID_ERROR && !P.failed && P.started && P.isP2p && !P.p2pRetried && p2p_moved_recently()) { /* the torrent's storage moved (a USB drive pulled out): the same stream once more, same moment */
     P.p2pRetried = 1; P.startAt = P.lastPos > 0 ? P.lastPos : 0; P.didResume = 0; P.live = 0; fprintf(stderr, "[player] stream error after the torrent storage moved: again at %.0f s\n", P.startAt); video_load(P.url); tv_text_again(); vs = video_state(); }
   if (vs == VID_ERROR && !P.failed && P.started && live_reload("stream error")) vs = video_state();
-  if (vs == VID_ERROR && !P.failed && P.started && P.relay[0] && !P.relayOff) { P.relayOff = 1; hproxy_tap_off(P.relay); fprintf(stderr, "[player] error through the relay: the file straight\n"); video_load(P.url); tv_text_again(); vs = video_state(); } /* (as before the relay) */
-  if (vs == VID_ERROR && !P.failed && P.started) { if (P.alt[0] && !P.altTried) { P.altTried = 1; fprintf(stderr, "[player] error, the fallback URL\n"); video_load(P.alt); tv_text_again(); } else { if (!P.errAt) P.errAt = now_(); if (!P.sizeTok || P.sizeAns || now_() - P.errAt > 4) fail(fail_reason()); } } /* the first URL failed: the same file the other way; the reason waits for the server's answer (4 s at most) */
+  if (vs == VID_ERROR && !P.failed && P.started && P.relay[0] && !P.relayOff) { P.relayOff = 1; hproxy_tap_off(P.relay); if (P.lastPos > 5) { P.startAt = P.lastPos; P.didResume = 0; P.live = 0; } fprintf(stderr, "[player] error through the relay: the file straight\n"); video_load(P.url); tv_text_again(); vs = video_state(); } /* (as before the relay) */
+  if (vs == VID_ERROR && !P.failed && P.started) { if (P.alt[0] && !P.altTried) { P.altTried = 1; fprintf(stderr, "[player] error, the fallback URL\n"); video_load(P.alt); tv_text_again(); } else { if (!P.errAt) P.errAt = now_(); if (!P.sizeTok || P.sizeAns || now_() - P.errAt > 4) { const char *why = fail_reason(); if (can_refresh_failed(fmtRefNow != 0)) { try_refresh_failed(why); return; } fail(why); } } } /* the first URL failed: the same file the other way; the reason waits for the server's answer (4 s at most) */
   /* a channel that loaded and shows no picture 12 s on (it answers, then nothing: a dead origin behind a CDN, a key
      refused, a playlist that never moves): its next stream, as an error would; the preview gives up the same way */
   if (live_title() && !P.isTrailer && P.started && !P.live && !P.failed && P.vidAt && !video_live() && now_() - P.vidAt > 12) { P.vidAt = 0; fail(T("This channel isn't broadcasting right now")); }
@@ -2856,8 +2944,9 @@ void player_tick(float dt) {
   if (P.liveT0 && !P.autoAudDone && now_() - P.liveT0 < 15) { static double aAt; if (now_() - aAt > 0.5) { aAt = now_(); auto_audio(); } } /* (the player may list the file's tracks a moment after the first picture: asked again until it has, 15 s at most) */
   if (!P.live && P.started && video_live()) { /* (P.started: this title's own stream asked for, as start_video says; before it, a picture still running is another's: Home's trailer while the best stream is chosen) */
     if (!P.liveT0) { P.liveT0 = now_(); P.steadyAt = 0; apply_aspect(); try_resume(); auto_audio(); load_emb_tracks(); }
+    if (P.wrong > 0 && can_refresh_failed(0)) { try_refresh_failed(T("The remembered stream no longer points to this video")); return; }
     int steady = (video_state() == VID_PLAYING || paused()) && !video_settling(); if (!steady) P.steadyAt = 0; else if (!P.steadyAt) P.steadyAt = now_();
-    if ((P.steadyAt && now_() - P.steadyAt > (P.quiet ? 0.06 : 0.35)) || now_() - P.liveT0 > 15) { /* (a channel switched to: up at its first frames) */ P.live = 1; pg_ask(); if (live_title()) { live_reach_set(P.id, 1); live_found_keep(P.id, &P.st); } /* (a channel: it really plays; its stream kept as the one that does) */ if (!live_title() && !P.isTrailer) { char raw[1100]; snprintf(raw, sizeof raw, "%s %s", P.sname, P.st.filename); best_fmt_played(best_fmt_of(raw)); } /* (a format that plays here: its refusals forgotten) */ fprintf(stderr, "[player] picture running after %.1f s\n", now_() - P.liveT0); ctx_playing(); /* (what plays, for a crash report: never its title) */ if (resumeMsg[0]) { toast(resumeMsg, 2500, NULL); resumeMsg[0] = 0; }
+    if ((P.steadyAt && now_() - P.steadyAt > (P.quiet ? 0.06 : 0.35)) || now_() - P.liveT0 > 15) { /* (a channel switched to: up at its first frames) */ P.live = 1; pg_ask(); if (live_title()) { live_reach_set(P.id, 1); live_found_keep(P.id, &P.st); } /* (a channel: it really plays; its stream kept as the one that does) */ if (!live_title() && !P.isTrailer) { char raw[1100]; snprintf(raw, sizeof raw, "%s %s", P.sname, P.st.filename); best_fmt_played(best_fmt_of(raw)); if (strcmp(P.type, "other") && !no_lib() && !wrong_file()) sb_remember_stream(P.id, P.vid, &P.st); } /* (a format that plays here: its refusals forgotten; remembered only once live) */ fprintf(stderr, "[player] picture running after %.1f s\n", now_() - P.liveT0); ctx_playing(); /* (what plays, for a crash report: never its title) */ if (resumeMsg[0]) { toast(resumeMsg, 2500, NULL); resumeMsg[0] = 0; }
       { static int tr; const char *e = getenv("SB_PLAY_TRAY"); if (e && !tr) { tr = 1; open_tray(!strcmp(e, "src") ? 2 : !strcmp(e, "eps") ? 1 : !strcmp(e, "aud") ? 3 : 4); } } } } /* (development: SB_PLAY_TRAY=src|eps|aud|subs opens that tray once the picture runs, for pictures of it) */
   if (!video_live()) P.liveT0 = 0;
   if (P.live && !P.skipsAsked && dur() > 0) load_skips(); /* once the length is known: segments are checked against it */

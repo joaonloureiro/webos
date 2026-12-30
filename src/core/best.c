@@ -14,6 +14,7 @@
 #include "core/app.h"
 #include "core/json.h"
 #include "core/net.h"
+#include "core/p2p.h"
 #include "core/store.h"
 #include "platform/plat.h"
 #include <pthread.h>
@@ -339,6 +340,83 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
   const Stream *s = best ? best->s : NULL; if (best && out) *out = *best;
   free(rs); free(tk); return s;
 }
+const Stream *best_pick_binge(const Stream *const *list, int n, const char *addon, const char *binge, double durMin, const TvCaps *c, double mbps, BestRate *out) {
+  if (!addon || !*addon || !binge || !*binge) return NULL;
+  if (durMin <= 0) durMin = 100;
+  for (int i = 0; i < n; i++) {
+    const Stream *s = list[i]; BestRate r;
+    if (!s || !s->url[0] || strcmp(s->addon, addon) || strcmp(s->binge, binge)) continue;
+    if (!best_rate(s, c, mbps, durMin, &r) || r.nodec || r.need * (s->p2p ? 1.6 : 1.15) > r.cap) continue;
+    if (out) *out = r;
+    return s;
+  }
+  return NULL;
+}
+static int sf_same_size(double a, double b) { return a > 0 && b > 0 && fabs(a - b) <= fmax(4096.0, a * 0.001); }
+static const char *sf_base(const char *p) {
+  const char *s1 = strrchr(p, '/'), *s2 = strrchr(p, '\\');
+  const char *s = s1 && s2 ? (s1 > s2 ? s1 : s2) : (s1 ? s1 : s2);
+  return s ? s + 1 : p;
+}
+static int sf_eq_icase(const char *a, const char *b) {
+  for (; *a && *b; a++, b++) {
+    unsigned char ca = (unsigned char)*a, cb = (unsigned char)*b;
+    if (ca >= 'A' && ca <= 'Z') ca += 32;
+    if (cb >= 'A' && cb <= 'Z') cb += 32;
+    if (ca != cb) return 0;
+  }
+  return *a == *b;
+}
+static int sf_has_icase(const char *hay, const char *needle) {
+  if (!hay || !needle || !*needle) return 0;
+  char hl[1024], nl[256];
+  lower(hay, hl, sizeof hl);
+  lower(needle, nl, sizeof nl);
+  return strstr(hl, nl) != NULL;
+}
+const Stream *best_pick_same_file(const Stream *const *list, int n, const Stream *want, int preferFreshUrl) {
+  if (!list || n <= 0 || !want) return NULL;
+  const char *wbase = want->filename[0] ? sf_base(want->filename) : "";
+  const Stream *best = NULL;
+  int bestScore = 0;
+  for (int i = 0; i < n; i++) {
+    const Stream *s = list[i];
+    if (!s || !s->url[0] || s->p2p != want->p2p) continue;
+    if (want->addon[0] && strcmp(s->addon, want->addon)) continue;
+    const char *sbase = s->filename[0] ? sf_base(s->filename) : "";
+    if (wbase[0] && sbase[0] && !sf_eq_icase(sbase, wbase)) continue;
+    if (want->size > 0 && s->size > 0 && !sf_same_size(s->size, want->size)) continue;
+    int score = 0;
+    if (want->hash[0] && s->hash[0] && sf_eq_icase(s->hash, want->hash)) score = 500;
+    else if (wbase[0] && sbase[0] && sf_same_size(s->size, want->size)) score = 400;
+    else if (wbase[0] && sbase[0]) score = 300;
+    else if ((wbase[0] && !sbase[0] && sf_has_icase(s->title, wbase)) ||
+             (!wbase[0] && sbase[0] && sf_has_icase(want->title, sbase))) score = 250;
+    else if (want->binge[0] && s->binge[0] && !strcmp(s->binge, want->binge) && sf_same_size(s->size, want->size)) score = 200;
+    else if (want->title[0] && !strcmp(s->title, want->title) && (!want->name[0] || !strcmp(s->name, want->name))) score = 100;
+    else if (!want->hash[0] && !wbase[0] && !want->binge[0] && !want->title[0] && want->url[0] && !strcmp(s->url, want->url)) score = 50;
+    if (score <= 0) continue;
+    if (preferFreshUrl && want->url[0] && strcmp(s->url, want->url)) score += 10;
+    if (score > bestScore) { bestScore = score; best = s; }
+  }
+  return best;
+}
+const Stream *best_pick_order(const Stream *const *list, int n, double durMin, const TvCaps *c, double mbps, BestRate *out) {
+  if (!c) { c = best_caps(); if (!c) c = &FALLBACK; }
+  if (mbps < 0) mbps = best_net_mbps();
+  if (durMin <= 0) durMin = 100;
+  for (int pass = 0; pass < 3; pass++) {
+    for (int i = 0; i < n; i++) {
+      const Stream *s = list[i]; BestRate r;
+      if (!s || !s->url[0] || !rate(s, c, mbps, durMin, &r, NULL)) continue;
+      if (pass == 0 && (r.nodec || r.need * (s->p2p ? 1.6 : 1.15) > r.cap)) continue;
+      if (pass == 1 && r.nodec) continue;
+      if (out) *out = r;
+      return s;
+    }
+  }
+  return NULL;
+}
 
 #ifdef SB_BEST_PURE
 int best_dts_mode(void) { return 0; } /* the scoring test: Auto, as the web app scores */
@@ -569,11 +647,12 @@ static unsigned long long skipped[24]; static int nSkipped;
 static unsigned long long url_hash(const char *u) { unsigned long long h = 1469598103934665603ull; for (; *u; u++) { h ^= (unsigned char)*u; h *= 1099511628211ull; } return h; }
 void best_skip(const char *url) { if (url && *url) skipped[nSkipped++ % 24] = url_hash(url); }
 static int was_skipped(const Stream *s) { unsigned long long h = url_hash(s->url); for (int i = 0; i < nSkipped && i < 24; i++) if (skipped[i] == h) return 1; return 0; }
-static struct { unsigned tok; int on, done, fin, wait, said3, t12, t30, dur; double t0; char type[16], vid[SB_VID]; Stream *all; int n, cap; BestStatusCb status; BestDoneCb cb; void *ud; } F;
-static void flow_end(void) { F.on = 0; free(F.all); F.all = NULL; F.n = F.cap = 0; }
+static struct { unsigned tok; int on, done, fin, wait, said3, t12, t15, t30, dur, matchOnly, refresh, preferFresh; double t0; char type[16], vid[SB_VID], addon[96], binge[96]; Stream want; Stream *all; int *gidx; int n, cap; BestStatusCb status; BestDoneCb cb; BestRefreshCb rcb; void *ud; } F;
+static void flow_end(void) { F.on = 0; free(F.all); free(F.gidx); F.all = NULL; F.gidx = NULL; F.n = F.cap = 0; }
 static void say(void) {
   if (!F.on || F.fin || !F.status) return; int slow = F.wait > 0 && app_now() - F.t0 > 2.8; char t[256], n[16]; /* only when it takes a while: some addons are slow */
-  size_t k = snprintf(t, sizeof t, "%s", T("Choosing the best stream"));
+  if (F.refresh) { F.status(T("Refreshing stream\xe2\x80\xa6"), F.ud); return; }
+  size_t k = snprintf(t, sizeof t, "%s", F.binge[0] ? T("Finding the closest source\xe2\x80\xa6") : T("Choosing the best stream"));
   if (F.n) { snprintf(n, sizeof n, "%d", F.n); k += snprintf(t + k, sizeof t - k, "  \xc2\xb7  %s", T1("{n} found", "n", n)); }
   if (slow && k < sizeof t) { snprintf(n, sizeof n, "%d", F.wait); snprintf(t + k, sizeof t - k, "  \xc2\xb7  %s", F.wait == 1 ? T("waiting for 1 addon") : T1("waiting for {n} addons", "n", n)); }
   F.status(t, F.ud);
@@ -581,32 +660,88 @@ static void say(void) {
 static void decide(int force) {
   if (!F.on || F.fin) return;
   double el = app_now() - F.t0;
-  if (!F.done && !force && el < 10) return;
-  const Stream **l = F.n ? malloc(F.n * sizeof *l) : NULL; int nl = 0; for (int i = 0; i < F.n; i++) if (!was_skipped(&F.all[i])) l[nl++] = &F.all[i]; /* never one that just failed */
-  BestRate r; const Stream *b = best_pick(l, nl, F.dur, NULL, -1, &r); free(l);
-  if (!b) { if (!F.done && el < 30) return; F.fin = 1; BestDoneCb cb = F.cb; void *ud = F.ud; fprintf(stderr, "[best] nothing suits this TV (%d streams)\n", F.n); flow_end(); if (cb) cb(NULL, NULL, ud); return; }
+  int wait = !F.done && !force && el < (F.refresh ? 15.0 : 10.0);
+  if (wait && !F.binge[0] && !F.refresh) return;
+  const Stream **l = F.n ? malloc(F.n * sizeof *l) : NULL; int nl = 0;
+  if (l) {
+    int curG = -1;
+    for (;;) {
+      int nextG = -1;
+      for (int i = 0; i < F.n; i++) if (F.gidx[i] > curG && (nextG < 0 || F.gidx[i] < nextG)) nextG = F.gidx[i];
+      if (nextG < 0) break;
+      curG = nextG;
+      for (int i = 0; i < F.n; i++)
+        if (F.gidx[i] == curG && (F.refresh || (!was_skipped(&F.all[i]) && (!F.binge[0] || !F.all[i].p2p || p2p_available()))))
+          l[nl++] = &F.all[i];
+    }
+  }
+  if (F.refresh) {
+    const Stream *m = best_pick_same_file(l, nl, &F.want, F.preferFresh);
+    free(l);
+    int freshOk = m && (!F.preferFresh || !F.want.url[0] || strcmp(m->url, F.want.url) != 0);
+    if (!freshOk && wait) return;
+    F.fin = 1;
+    int total = F.n;
+    Stream pick; if (m) pick = *m;
+    BestRefreshCb rcb = F.rcb; void *ud = F.ud;
+    flow_end();
+    if (rcb) rcb(m ? &pick : NULL, total, ud);
+    return;
+  }
+  BestRate r; const Stream *b = best_pick_binge(l, nl, F.addon, F.binge, F.dur, NULL, -1, &r);
+  if (!b && !wait && !F.matchOnly) b = !strcmp(store_get("bestOrder", "origin"), "addon") ? best_pick_order(l, nl, F.dur, NULL, -1, &r) : best_pick(l, nl, F.dur, NULL, -1, &r);
+  free(l);
+  if (!b) { if (!F.done && el < (F.matchOnly ? 10 : 30)) return; F.fin = 1; BestDoneCb cb = F.cb; void *ud = F.ud; fprintf(stderr, "[best] nothing suits this TV (%d streams)\n", F.n); flow_end(); if (cb) cb(NULL, NULL, ud); return; }
   F.fin = 1; char info[2048]; best_stream_info(b, info, sizeof info); if (strlen(info) > 160) info[160] = 0; fprintf(stderr, "[best] %s | %s\n", r.sum, info);
   if (F.status) F.status(r.sum, F.ud);
   Stream pick = *b; r.s = &pick; BestDoneCb cb = F.cb; void *ud = F.ud; flow_end(); if (cb) cb(&pick, &r, ud);
 }
 static void on_part(StreamGroup *g, int gi, void *ud) {
-  (void)gi;
   if (F.on && !F.fin && (unsigned)(uintptr_t)ud == F.tok) {
-    if (F.n + g->n > F.cap) { F.cap = (F.n + g->n) * 2; F.all = realloc(F.all, F.cap * sizeof *F.all); }
+    if (F.n + g->n > F.cap) { F.cap = (F.n + g->n) * 2; F.all = realloc(F.all, F.cap * sizeof *F.all); F.gidx = realloc(F.gidx, F.cap * sizeof *F.gidx); }
+    for (int i = 0; i < g->n; i++) F.gidx[F.n + i] = gi;
     memcpy(F.all + F.n, g->items, g->n * sizeof *g->items); F.n += g->n; say(); decide(0);
   }
   free(g->items); /* the part's streams belong to whoever receives them */
 }
 static void on_ans(int pending, int count, void *ud) { (void)count; if ((unsigned)(uintptr_t)ud != F.tok) return; F.wait = pending; say(); }
 static void on_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud != F.tok || !F.on) return; F.done = 1; decide(1); }
-static void on_caps(const TvCaps *c, void *ud) { (void)c; if (!F.on || (unsigned)(uintptr_t)ud != F.tok) return; sb_streams_ex(F.type, F.vid, on_part, on_done, on_ans, ud); }
-unsigned best_choose(const char *type, const char *vid, int durMin, BestStatusCb status, BestDoneCb done, void *ud) {
-  static unsigned tokN; flow_end(); memset(&F, 0, sizeof F);
+static void on_caps(const TvCaps *c, void *ud) {
+  (void)c;
+  if (!F.on || (unsigned)(uintptr_t)ud != F.tok) return;
+  if (F.refresh) {
+    sb_streams_drop_kept(F.vid);
+    if (F.want.addon[0]) {
+      char names[24][96];
+      int n = sb_stream_addons(F.type, F.vid, names, 24), which = -1;
+      for (int i = 0; i < n; i++) if (!strcmp(names[i], F.want.addon)) { which = i; break; }
+      if (which >= 0) { sb_streams_one_ex(F.type, F.vid, which, on_part, on_done, on_ans, ud); return; }
+    }
+  }
+  sb_streams_ex(F.type, F.vid, on_part, on_done, on_ans, ud);
+}
+static unsigned tokN;
+unsigned best_choose_binge(const char *type, const char *vid, int durMin, const char *addon, const char *binge, int allowFallback, BestStatusCb status, BestDoneCb done, void *ud) {
+  flow_end(); memset(&F, 0, sizeof F);
   { const char *au = store_get("defaultAudioTrack", ""), *su = store_get("subsLang", ""); best_set_langs(au, su); } /* the user's audio and subtitle languages, for this choice */
   F.tok = ++tokN; F.on = 1; F.wait = -1; F.t0 = app_now(); F.dur = durMin > 0 ? durMin : 100; F.status = status; F.cb = done; F.ud = ud;
   snprintf(F.type, sizeof F.type, "%s", type); snprintf(F.vid, sizeof F.vid, "%s", vid);
+  snprintf(F.addon, sizeof F.addon, "%s", addon ? addon : ""); snprintf(F.binge, sizeof F.binge, "%s", binge ? binge : ""); F.matchOnly = !allowFallback;
   unsigned tok = F.tok; say();
   best_caps_probe(on_caps, (void *)(uintptr_t)tok);
+  return tok;
+}
+unsigned best_choose(const char *type, const char *vid, int durMin, BestStatusCb status, BestDoneCb done, void *ud) {
+  return best_choose_binge(type, vid, durMin, NULL, NULL, 1, status, done, ud);
+}
+unsigned best_refresh_stream(const char *type, const char *vid, const Stream *want, int preferFreshUrl, BestStatusCb status, BestRefreshCb done, void *ud) {
+  if (!type || !vid || !want) { if (done) done(NULL, 0, ud); return 0; }
+  flow_end(); memset(&F, 0, sizeof F);
+  F.tok = ++tokN; F.on = 1; F.wait = -1; F.t0 = app_now(); F.refresh = 1; F.preferFresh = preferFreshUrl;
+  F.want = *want; F.status = status; F.rcb = done; F.ud = ud;
+  snprintf(F.type, sizeof F.type, "%s", type); snprintf(F.vid, sizeof F.vid, "%s", vid);
+  unsigned tok = F.tok; say();
+  on_caps(NULL, (void *)(uintptr_t)tok);
   return tok;
 }
 void best_choose_cancel(unsigned tok) { if (F.on && F.tok == tok) flow_end(); }
@@ -619,13 +754,13 @@ void best_tick(void) {
   if (sr) speed_landed(sok, mb);
   if (F.on) { double el = app_now() - F.t0;
     if (!F.said3 && el >= 3) { F.said3 = 1; say(); }
+    if (F.on && F.refresh && !F.t15 && el >= 15.1) { F.t15 = 1; decide(1); }
     if (F.on && !F.t12 && el >= 10.1) { F.t12 = 1; decide(0); }
     if (F.on && !F.t30 && el >= 30.1) { F.t30 = 1; decide(1); } }
 }
 #endif
 
 /* ---- formats this TV refused (see best.h) ---- */
-static const char *const FMT_KEY[5] = { "refAv1", "refHevc10", "refDv", "ref4k", "refHdr" };
 static int fmt_bit(int fmt) { for (int i = 0; i < 5; i++) if (fmt == 1 << i) return i; return -1; }
 const char *best_fmt_word(int fmt) { static const char *const W[5] = { "AV1", "HEVC 10-bit", "Dolby Vision", "4K", "HDR" }; int b = fmt_bit(fmt); return b >= 0 ? W[b] : "?"; }
 int best_fmt_of(const char *label) {
@@ -641,6 +776,7 @@ int best_fmt_of(const char *label) {
 int best_fmt_blame(const char *label) { int f = best_fmt_of(label);
   if (f & FMT_AV1) return FMT_AV1; if ((f & FMT_DV) && !(f & FMT_HDR)) return FMT_DV; if (f & FMT_HEVC10) return FMT_HEVC10; if (f & FMT_HDR) return FMT_HDR; if (f & FMT_4K) return FMT_4K; return 0; }
 #ifndef SB_BEST_PURE
+static const char *const FMT_KEY[5] = { "refAv1", "refHevc10", "refDv", "ref4k", "refHdr" };
 static int fmt_count(int b) { return (int)js_num(store_node("tvCaps2"), FMT_KEY[b], 0); }
 static void fmt_set(int b, int v) { const cJSON *o = store_node("tvCaps2"); cJSON *n = cJSON_IsObject(o) ? cJSON_Duplicate(o, 1) : cJSON_CreateObject(); if (!n) return;
   cJSON_DeleteItemFromObjectCaseSensitive(n, FMT_KEY[b]); if (v > 0) cJSON_AddNumberToObject(n, FMT_KEY[b], v); store_set_node("tvCaps2", n); capsKnown = -1; } /* (the caps read again with it) */

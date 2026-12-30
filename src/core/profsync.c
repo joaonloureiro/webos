@@ -35,7 +35,7 @@ static void rev_drop(const char *id) { cJSON *p = store_root_node("profiles"), *
    carried in the bundle under their own name */
 static const struct { const char *pre, *bun; int vmax; } KF[] = { { "aspect_", "aspect", 32 }, { "adOn_", "addons", 8 } };
 #define NKF ((int)(sizeof KF / sizeof *KF))
-static int kfam(const char *k) { for (int i = 0; k && i < NKF; i++) if (!strncmp(k, KF[i].pre, strlen(KF[i].pre))) return i; return -1; }
+static int kfam(const char *k) { if (k && !strcmp(k, "adOn__profAddon")) return -1; for (int i = 0; k && i < NKF; i++) if (!strncmp(k, KF[i].pre, strlen(KF[i].pre))) return i; return -1; }
 static int travels(const char *k) { return k && !derived(k) && (store_is_person_pref(k) || kfam(k) >= 0); }
 static const char *const FAM[] = { "cwHide", "upHide", "twHide", "twPbDrop", "showPrefs", "tasteMarks", "tasteStarts", NULL }; /* a person's sets: each entry its own revision (see the sets below); Taste's marks and starts too */
 static int fam_of(const char *k) { for (int i = 0; k && FAM[i]; i++) if (!strcmp(FAM[i], k)) return i; return -1; }
